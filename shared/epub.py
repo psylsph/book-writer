@@ -133,7 +133,10 @@ def find_book_title(chapters_dir):
     the newest assembled book (draft.md, draft-2.md ...), else the saved
     story bible."""
     out = Path(chapters_dir).resolve().parent
-    books = [p for p in out.glob("*.md") if p.name != "story_bible.md"]
+    # the seeds sit there too (seed.md, and the web GUI's seed_original.md);
+    # a seed with headings would otherwise pass for the book
+    books = [p for p in out.glob("*.md")
+             if p.name not in ("story_bible.md", "seed.md", "seed_original.md")]
     for path in sorted(books, key=lambda p: p.stat().st_mtime, reverse=True):
         title = _book_title_of(path)
         if title:

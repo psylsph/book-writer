@@ -35,6 +35,34 @@ def test_outsiders_are_the_living_named_characters_not_told():
     assert kc.outsiders(SECRET, "The marsh was still.", BIBLE, {}) == []
 
 
+def test_a_quote_must_share_content_with_the_secret(monkeypatch):
+    """A real sentence about something else is not evidence of knowing this
+    secret: the check used to accept any quote that was in the chapter."""
+    _reply(monkeypatch, answer=True, who="Tom",
+           quote="Friday dawn found Elizabeth and Tom back at the winch.")
+    assert check() is False
+    _reply(monkeypatch, answer=True, who="Tom", quote=QUOTE)
+    assert check() is not False
+
+
+def test_private_realisations_are_not_shared_secrets():
+    assert kc.is_private_realisation(
+        "She recognises that she has been soaked since twenty past eight")
+    assert kc.is_private_realisation(
+        "He learns, from Gillian asking after 'your room', what the village thinks")
+    # a telling/concealment is a real secret
+    assert not kc.is_private_realisation(
+        "She recognises it and decides not to tell Stuart")
+    assert not kc.is_private_realisation("the letter names her heir to the chapel")
+
+
+def test_a_witness_at_the_revelation_is_not_asked_about():
+    """Tom was in the room when it was said, so he is not "never told". The
+    check used to ask about him because only the recorded learner counted."""
+    secret = dict(SECRET, who=["Elizabeth Hale"], witnesses=["Tom Baker"])
+    assert kc.outsiders(secret, QUIP, BIBLE, CUM["dead"]) == ["Anna Cole"]
+
+
 def test_a_title_surname_or_nickname_counts_as_naming_the_character():
     assert kc.named_in("Dr Cole came down the jetty.", "Anna Cole")
     assert kc.named_in("\"Morning, Liz,\" he said.", "Elizabeth Hale",
@@ -92,11 +120,61 @@ def test_check_chapter_asks_once_per_secret_and_skips_empty_chapters(monkeypatch
 
     monkeypatch.setattr(kc, "generate_with_wait", fake)
     issues = kc.check_chapter(NUMBER, QUIP, CUM, BIBLE)
-    assert len(calls) == 1 and "NOT TOLD: Tom Baker, Anna Cole" in calls[0]
+    # one question per secret, then one stricter confirmation of the finding
+    assert len(calls) == 2 and "NOT TOLD: Tom Baker, Anna Cole" in calls[0]
     assert issues[0]["type"] == "knowledge" and QUOTE in issues[0]["description"]
     calls.clear()
     assert kc.check_chapter(NUMBER, "The marsh was still.", CUM, BIBLE) == []
     assert calls == []
+
+
+_BURST_DETAIL = ("Tom crossed the yard slowly. Anna watched him from the step. "
+                 "Tom said nothing at all. Anna wrote it down in her book. "
+                 "Tom left before the rain.")
+
+
+def _secret_record(count, witnesses=(), detail=_BURST_DETAIL):
+    return {"secrets": [{"chapter": 1, "who": ["Elizabeth Hale"],
+                         "detail": detail,
+                         "witnesses": list(witnesses)}
+                        for _ in range(count)], "dead": {}}
+
+
+def test_the_same_quote_is_not_counted_twice(monkeypatch):
+    """One passage can look like evidence for two recorded secrets; it is one
+    finding, not two (the score must not double-count it)."""
+    monkeypatch.setattr(kc, "generate_with_wait",
+                        lambda *a, **k: jsonlib.dumps(
+                            {"answer": True, "who": "Tom", "quote": QUOTE}))
+    issues = kc.check_chapter(NUMBER, QUIP, _secret_record(
+        2, detail="the letter names her heir to the chapel"), BIBLE)
+    assert len(issues) == 1
+
+
+def test_a_burst_of_knowledge_findings_is_capped(monkeypatch):
+    draft = ("Tom crossed the yard slowly. Anna watched him from the step. "
+             "Tom crossed the yard again. Anna wrote it down in her book. "
+             "Tom left before the rain.")
+    quotes = ["Tom crossed the yard slowly.",
+              "Anna watched him from the step.",
+              "Tom crossed the yard again.",
+              "Anna wrote it down in her book.",
+              "Tom left before the rain."]
+    calls = []
+    asked = []
+
+    def fake(prompt, **kw):
+        calls.append(prompt)
+        if "A first check flagged" in prompt:
+            return jsonlib.dumps({"answer": True})
+        quote = quotes[len(asked)]
+        asked.append(quote)
+        return jsonlib.dumps({"answer": True, "who": "Tom", "quote": quote})
+
+    monkeypatch.setattr(kc, "generate_with_wait", fake)
+    issues = kc.check_chapter(5, draft, _secret_record(5), BIBLE)
+    assert len(issues) == kc.MAX_ISSUES_PER_CHAPTER
+    assert len(asked) < len(quotes)   # stopped early, did not ask all five
 
 
 def test_check_chapter_counts_unreadable(monkeypatch):

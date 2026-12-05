@@ -224,6 +224,29 @@ in `book.review_checks`, agent `knowledge`).
   signal, not a rate. The reviewer's number counts only issues typed
   `knowledge`; it may flag these chapters under another type.
 
+A later real run (Qwen4-35B-A3B-Uncensored, 12 chapters) produced 54
+`knowledge` findings, almost all false: the extractor had recorded public
+lines ("Edith tells him, in front of the table...", "Andrea tells the table...")
+and private realisations as secrets with an incomplete `who`. Every later
+chapter then flagged the witnesses, and at severity 5 each burst vetoed the
+revision. The check now excludes everyone present when the secret was revealed
+(the extractor already records `present`), skips a recorded secret that is only
+a private realisation, drops duplicate quotes, and stops at three findings per
+chapter; the editor counts at most two knowledge findings in its revision
+score. The extractor prompt also asks for real secrets only. This keeps the
+high recall on genuine secrets in the eval while removing the false-alarm
+bursts.
+
+Re-measured on Qwen4-35B-A3B-Uncensored after these guards and the second
+confirmation call (thinking off, one run, the same 20 cases): 4 of 4 planted
+errors found, 0 false alarms, 0 unreadable, 2.2 s/chapter. On the real 12-chapter
+run the check went from 54 findings to 3 (chapter 12: 10 to 0); the three are
+on the Ch2 labour secret and the Ch1 second-starters line and are at least
+plausible continuity problems, not a burst. Thinking low was slower on the real
+chapters and did not clearly improve the answers, so the production setting
+stays off for this model; re-run `tools/knowledge_eval.py` whenever the
+`knowledge` agent's model changes.
+
 ### Operational findings
 
 - **Runaway replies are real.** A reviewer reply decoded past 9,800 tokens

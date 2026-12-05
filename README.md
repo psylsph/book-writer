@@ -324,7 +324,10 @@ reviewing and extraction respectively.
   defaults.
 - **Cap the output.** `llm.max_tokens` (10240 here) plus the built-in ceilings
   for the short structured agents stop a model that loops in JSON from running
-  forever; the over-long-chapter tightening pass handles the rest.
+  forever; the over-long-chapter tightening pass handles the rest. A reply that
+  hits the limit with almost no answer (a thinking model that spends the whole
+  budget in `reasoning_content`) is retried once with thinking off, so a
+  starved reply cannot become a 64-word fragment or a lost review.
 
 ## Usage
 
@@ -631,10 +634,12 @@ flowchart TD
   It is moved to `output/web/.trash/<run>`, not erased: move it back to
   restore it, or empty the folder to free the space. A book being written
   must be stopped first.
-- **The seed review's work is in Files.** The kept expanded seed is `seed.md`;
+- **The seed review's work is in Files.** The seed as you typed it is
+  `seed_original.md`; the kept expanded seed is `seed.md`;
   the review report (`interim/seed_review.md`) and each round's expansion,
   including one the code check rejected (`seed_round_NN_rejected.md`), are
-  listed too, as is each chapter's web fact-check
+  listed too, as are each chapter's research brief
+  (`interim/lore_chapter_NN.md`) and web fact-check
   (`interim/search_chapter_NN.md`: the claims, queries, verdicts and results).
 - **Read a book in the browser.** Once chapters exist, the Files box gains an
   *open book (live HTML)* link: the whole book as one self-contained page
@@ -938,16 +943,27 @@ continuity checks (deaths, who has met, timeline) there are:
   (your seed's rules a word-counter can't check: POV, tense, content and style);
   `knowledge` (does anyone act on a secret nobody told them? One narrow call per
   recorded secret, run as the `knowledge` agent, and only when a named character
-  was never told it; the answer needs a quote that is really in the chapter. The
-  broad review caught this 1 time in 8 on a 27B model, this check every time with
-  no false alarms; see ROADMAP.md, Measurements. A `review_checks` list that
-  predates it and names only the other three leaves it off).
+  was never told it; everyone present when it was revealed counts as told, so a
+  public line cannot flag the room, and a private thought that nobody was told
+  is not treated as a shared secret. The answer needs a quote that is really in
+  the chapter and shares a distinctive word with the secret, and a second,
+  stricter call confirms the finding; duplicates on the same quote are dropped
+  and at most three findings are reported per chapter.
+  The broad review caught this 1 time in 8 on a 27B model, this check every
+  time with no false alarms on that model; re-measure with
+  `tools/knowledge_eval.py` after changing the `knowledge` agent's model (see
+  ROADMAP.md, Measurements). A `review_checks` list that predates it and names
+  only the other three leaves it off).
   Findings feed the same bounded revise loop; for an outline gap the reviser
   adds the missing beat as a short passage.
 - **Judging a revision**: a revision (or polish) is kept only if it does not
   make the chapter worse by *severity*, not by a raw count of findings. A
   continuity error weighs 5, a missed outline beat or broken constraint 3, a
   name typo or point-of-view slip 2, a banned word, quota or repeated phrase 1.
+  A `knowledge` finding also weighs 5, but at most two per chapter count in
+  this comparison: a burst of them is more often a stale secret record or a
+  model finding the same passage repeatedly than a chapter with many genuine
+  mistakes, and letting all of them weigh made every revision look worse.
   Length weighs nothing here (quality over quantity): a short chapter can
   still earn expansion rounds, but a tighter revision that fixes a real
   finding is kept even under the minimum. A shorter revision that fixes

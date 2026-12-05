@@ -285,6 +285,15 @@ def test_title_ignores_md_files_that_are_not_books(tmp_path):
     assert epub.load_chapters(out / "chapters")[0] == "The Real Title"
 
 
+def test_title_ignores_the_seeds_even_when_newer_than_the_book(tmp_path):
+    out = _write_run(tmp_path)
+    os.utime(out / "draft.md", (1_000_000, 1_000_000))
+    for name in ("seed.md", "seed_original.md"):
+        (out / name).write_text("# The Seed Title\n\n## Premise\n\nx\n",
+                                encoding="utf-8")
+    assert epub.load_chapters(out / "chapters")[0] == "The Real Title"
+
+
 def test_title_comes_from_the_newest_book(tmp_path):
     out = _write_run(tmp_path)                    # draft.md: "The Real Title"
     older = out / "draft-1.md"                    # sorts first, but is older

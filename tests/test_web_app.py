@@ -230,6 +230,29 @@ def test_resuming_reuses_the_same_directory(web):
     assert web.spawned[1][0].directory == first
 
 
+def test_the_original_seed_is_kept_and_downloadable(web):
+    """Regression: the author's seed was only in job/ (not downloadable), and
+    seed.md becomes the seed review's expansion, so the page could not give
+    the original back."""
+    run_id = start(web)
+    directory = web.module._job(run_id).directory
+    (directory / "seed.md").write_text("# The Marsh Light\n\nexpanded\n")
+    paths = {f["path"] for f in web.client.get(f"/api/runs/{run_id}").json()["files"]}
+    assert "seed_original.md" in paths
+    response = web.client.get(f"/api/runs/{run_id}/file",
+                              params={"path": "seed_original.md"})
+    assert response.status_code == 200
+    assert response.text == SEED
+
+
+def test_resuming_an_older_run_backfills_its_original_seed(web):
+    run_id = start(web)
+    original = web.module._job(run_id).directory / "seed_original.md"
+    original.unlink()                    # as a run started before the copy
+    assert web.client.post("/api/runs", json={"resume": run_id}).status_code == 200
+    assert original.read_text() == SEED
+
+
 def test_resuming_an_unknown_run_is_404(web):
     response = web.client.post("/api/runs", json={"resume": "nope"})
     assert response.status_code == 404
@@ -798,10 +821,11 @@ def test_the_seed_review_and_search_files_are_listed_and_served(web):
     (interim / "seed_review.md").write_text("# Seed review")
     (interim / "seed_round_01_rejected.md").write_text("a lost round")
     (interim / "search_chapter_03.md").write_text("# Web fact-check")
+    (interim / "lore_chapter_02.md").write_text("# Research brief")
     (interim / "outline.md").write_text("not listed")
     paths = {f["path"] for f in web.client.get(f"/api/runs/{run_id}").json()["files"]}
     assert {"interim/seed_review.md", "interim/seed_round_01_rejected.md",
-            "interim/search_chapter_03.md"} <= paths
+            "interim/search_chapter_03.md", "interim/lore_chapter_02.md"} <= paths
     assert "interim/outline.md" not in paths
     url = f"/api/runs/{run_id}/file"
     assert web.client.get(url, params={"path": "interim/seed_review.md"}).text \

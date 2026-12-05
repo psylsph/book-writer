@@ -323,8 +323,9 @@ def test_the_knowledge_check_adds_its_issue_to_the_review(tmp_path, monkeypatch)
     issues, calls = _knowledge(tmp_path, monkeypatch)
     assert [i["type"] for i in issues] == ["knowledge"]
     assert KNOW_QUOTE in issues[0]["description"]
-    assert len(calls) == 1 and calls[0]["agent"] == "knowledge"
-    assert calls[0]["json_mode"] is True
+    # the narrow question, then its stricter confirmation
+    assert len(calls) == 2 and calls[0]["agent"] == "knowledge"
+    assert calls[1]["agent"] == "knowledge" and calls[0]["json_mode"] is True
 
 
 def test_it_can_be_switched_off_in_review_checks(tmp_path, monkeypatch):

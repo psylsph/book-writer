@@ -14,6 +14,8 @@ Directory layout per book (default under output/web/, BOOKWRITER_WEB_OUTPUT):
 
     <run>/config.yaml      generated: output.directory points back at <run>
     <run>/job/seed.md      the author's seed (passed with --seed)
+    <run>/seed_original.md the same seed, listed with the run's files: the
+                           seed.md beside it becomes the expanded master
     <run>/job/job.json     {id, pid, started, options}: is it running, and how
     <run>/job/exit.json    {exit_code, finished}: written by the child when it ends
     <run>/job/run.log      the child's stdout+stderr (the page's live log)
@@ -34,6 +36,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import subprocess
@@ -81,6 +84,10 @@ JOB_DIR = "job"
 ASK = "ask"             # inside JOB_DIR: question.json / answer.json
 JOB_FILE = "job.json"   # inside JOB_DIR
 EXIT_FILE = "exit.json" # inside JOB_DIR
+# The seed as the author typed it, beside the book. job/ is not downloadable
+# and seed.md is replaced by the seed review's expansion, so without this copy
+# the page had no way to get the original back.
+ORIGINAL_SEED = "seed_original.md"
 LOG_TAIL = 30           # log lines shown above a pending question
 
 
@@ -380,7 +387,8 @@ def _eta(chapters):
 
 def _files(directory):
     """The run's readable outputs: the book, the master seed, the bible, the
-    EPUB, the chapters, the seed review's report and rounds, and the web
+    EPUB, the chapters, the seed review's report and rounds, the research
+    briefs, and the web
     fact-check records. This list
     is also what /file will serve: the run's config.yaml, job journal and
     state/ are not for download."""
@@ -391,11 +399,13 @@ def _files(directory):
         found.append({"path": f"chapters/{path.name}", "size": path.stat().st_size})
     # what the seed review did: its report and each round's expanded seed
     # (seed.md above is the one kept; a rejected round is there to read too),
+    # each chapter's research brief (what a chapter shows as "researched"),
     # and the web fact-check of each chapter (claims, queries, verdicts and
     # the results SearXNG returned). Nothing else in interim/ is listed.
     interim = directory / "interim"
     for path in ([interim / "seed_review.md"]
                  + sorted(interim.glob("seed_round_*.md"))
+                 + sorted(interim.glob("lore_chapter_*.md"))
                  + sorted(interim.glob("search_chapter_*.md"))):
         if path.is_file():
             found.append({"path": f"interim/{path.name}",
@@ -929,6 +939,9 @@ def _start(request: RunRequest):
         job = _job(request.resume)
         if not (job.control / "seed.md").exists():
             raise HTTPException(409, "that run has no seed file to resume")
+        original = job.directory / ORIGINAL_SEED
+        if not original.exists():          # a run started before the copy
+            shutil.copyfile(job.control / "seed.md", original)
         if not job.options:
             job.options = request.model_dump()
         _refresh_env_overrides(job.directory / "config.yaml")
@@ -942,6 +955,7 @@ def _start(request: RunRequest):
     directory = BASE_DIR / run_id
     (directory / JOB_DIR).mkdir(parents=True, exist_ok=True)
     (directory / JOB_DIR / "seed.md").write_text(request.seed, encoding="utf-8")
+    (directory / ORIGINAL_SEED).write_text(request.seed, encoding="utf-8")
     _write_run_config(directory / "config.yaml", directory, request.model,
                       settings)
     job = Job(run_id, directory)

@@ -213,7 +213,7 @@ def merge_states(chronology, upto=None):
     dead = {}           # name -> death chapter
     met = {}            # pair_key -> first chapter
     relationships = {}  # pair_key -> (detail, chapter)
-    secrets = []        # {"who", "detail", "chapter"}
+    secrets = []        # {"who", "detail", "chapter", "witnesses"}
     injuries = []       # {"who", "detail", "chapter"}
     timeline = []       # {"chapter", "time", "location"}
     seen_names = set()
@@ -246,7 +246,14 @@ def merge_states(chronology, upto=None):
                         for j in range(i + 1, len(who)):
                             relationships[pair_key(who[i], who[j])] = (detail, n)
             if ev["type"] == "secret_revealed":
-                secrets.append({"who": who, "detail": detail, "chapter": n})
+                # `present` is everyone in the chapter. A secret told in front
+                # of the table is not a secret from the table, so the knowledge
+                # check must not ask whether those people know it. Presence is
+                # chapter-level (not scene-level), which treats a private aside
+                # in a crowded chapter as overheard - the safer error: it
+                # suppresses a false "nobody told them" issue.
+                secrets.append({"who": who, "detail": detail, "chapter": n,
+                                "witnesses": list(state.get("present") or [])})
             elif ev["type"] == "injury":
                 injuries.append({"who": who, "detail": detail, "chapter": n})
 

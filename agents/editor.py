@@ -70,11 +70,23 @@ SEVERITY = {
 }
 DEFAULT_SEVERITY = 3            # an issue type the reviewer made up
 
+# A chapter can trip one knowledge question per recorded secret, and a
+# re-review can turn the same passage into several findings. Beyond this many,
+# the rest do not weigh in the score: on a real run one stale "secret" record
+# produced 8 findings (40 points) and vetoed every revision. Two genuine
+# knowledge errors still weigh as much as two continuity errors; a burst
+# beyond that is a problem with the record or the check, not a reason to keep
+# regenerating the chapter. agents/knowledge_check.py also stops at 3.
+MAX_KNOWLEDGE_COUNT = 2
+
 
 def severity(lint, issues=()):
     """Weighted total of lint findings and reviewer issues (see SEVERITY)."""
+    extra = max(0, sum(1 for i in issues
+                       if i.get("type") == "knowledge") - MAX_KNOWLEDGE_COUNT)
     return (sum(SEVERITY.get(f["check"], DEFAULT_SEVERITY) for f in lint)
-            + sum(SEVERITY.get(i["type"], DEFAULT_SEVERITY) for i in issues))
+            + sum(SEVERITY.get(i["type"], DEFAULT_SEVERITY) for i in issues)
+            - extra * SEVERITY["knowledge"])
 
 
 def _earlier_bodies(n, drafts, final):

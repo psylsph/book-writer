@@ -53,6 +53,17 @@ def test_merge_states_tracks_meets_deaths_relationships():
     assert "Tom" not in cum["alive"]
 
 
+def test_merge_states_records_who_saw_a_secret_revealed():
+    """A public revelation is not a secret from the room: the check needs the
+    chapter's `present` list to stop flagging the witnesses later."""
+    chronology = {2: _state(2, present=["Aria", "Pip"],
+                            events=[{"type": "secret_revealed",
+                                     "who": ["Aria"],
+                                     "detail": "the letter names her heir"}])}
+    secret = merge_states(chronology)["secrets"][0]
+    assert secret["witnesses"] == ["Aria", "Pip"]
+
+
 def test_merge_states_upto_excludes_current_chapter():
     chronology = {
         1: _state(1, present=["A"], events=[]),

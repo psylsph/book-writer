@@ -129,7 +129,7 @@ Rules:
 - first_meeting: two characters meeting for the FIRST time in this chapter. If the text shows they already know each other, it is not a first meeting.
 - relationship_change: a clear shift shown in this chapter (new intimacy, a break, a betrayal). Not ordinary conversation, teamwork or friendliness.
 - death: a character dies in this chapter or is reported dead in it. injury: someone is physically hurt.
-- secret_revealed: someone learns something that was hidden from them; "who" is the person who learns it.
+- secret_revealed: someone learns something that was deliberately kept from someone else; "who" is the person who learns it. Do NOT record something said aloud to a whole group, an announcement, a joke or a public gesture, and do NOT record a private thought or realisation that nobody was told: those are not secrets. If the detail names who told whom, "who" is the person told, not the speaker.
 - Only include events that actually happened in this chapter; use [] if none. When unsure, leave the event out: a missing event is better than an invented one.
 - Use character names exactly as written.
 {names_line}

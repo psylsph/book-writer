@@ -284,6 +284,28 @@ def test_generate_prose_gives_up_after_max_continuations(tmp_path,
     assert len(calls) == 3
 
 
+def test_a_starved_thinking_reply_is_retried_without_thinking(
+        tmp_path, monkeypatch):
+    """A Gemma 4 thinking model spent the whole cap in reasoning_content and
+    returned a 64-word fragment; the retry must ask for the answer directly."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "llm:\n"
+        '  base_url: "http://localhost:9"\n'
+        '  model: "test-model"\n'
+        "  retries: 0\n"
+        "  enable_thinking: true\n"
+        "  reasoning_effort: low\n"
+    )
+    load_config(cfg)
+    calls = _post_recorder(monkeypatch, [("fragment " * 64, "length"),
+                                         ("the answer", "stop")])
+    assert generate("rewrite", agent="editor") == "the answer"
+    assert calls[0][1]["chat_template_kwargs"] == {
+        "reasoning_effort": "low", "enable_thinking": True}
+    assert calls[1][1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
 def test_generate_prose_waits_for_a_downed_endpoint(tmp_path, monkeypatch):
     _use_config(tmp_path, endpoint_wait=1)
     state = {"n": 0}

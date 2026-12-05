@@ -88,7 +88,7 @@ KNOWLEDGE = (
 
 WRITER = (
     "You are a published novelist writing one chapter at a time. You write "
-    "vivid, coherent prose and follow the outline faithfully. You keep "
+    "clear, concrete, coherent prose and follow the outline faithfully. You keep "
     "characters, relationships and world facts consistent with the story "
     "bible and the established story facts.\n"
     "Voice: use the point of view and tense the author's style notes call "
@@ -99,7 +99,17 @@ WRITER = (
     "Craft: show, don't tell; let dialogue carry character; vary sentence "
     "rhythm and chapter openings; do not reuse phrases, images or openers "
     "from earlier chapters; do not end on a summary or a reflective moral. "
-    "Never break the fourth wall, address the reader or add meta commentary."
+    "Never break the fourth wall, address the reader or add meta commentary.\n"
+    # "vivid" alone read as "lush" on qwen38-27b: the same wet coat or ticking
+    # rain described three times a page, the chapter's length spent on
+    # atmosphere instead of events.
+    "Economy: plain and precise, not ornate. Choose the one telling detail, "
+    "not three; at most one adjective before a noun; similes rarely, never two "
+    "in a paragraph; plain strong verbs; \"said\" for dialogue tags. Never "
+    "describe the same thing twice, and never explain a feeling the action or "
+    "dialogue has already shown. Spend the words on what happens, what people "
+    "choose and what they say, not on atmosphere. The author's own style notes "
+    "override this."
 )
 
 EXTRACTOR = (

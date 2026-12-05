@@ -370,6 +370,16 @@ def test_severity_weighs_continuity_above_surface_findings():
     assert editor.severity([], [{"type": "made_up_type"}]) == \
         editor.DEFAULT_SEVERITY
 
+
+def test_severity_caps_a_burst_of_knowledge_findings():
+    """One stale secret record used to yield 8 findings (40 points) and veto
+    every revision; two still count in full."""
+    many = [{"type": "knowledge"} for _ in range(8)]
+    assert editor.severity([], many) == (
+        editor.MAX_KNOWLEDGE_COUNT * editor.SEVERITY["knowledge"])
+    assert editor.severity([], many[:2]) == \
+        2 * editor.SEVERITY["knowledge"]
+
 def test_a_short_chapter_is_expanded_with_the_length_instructions(
         tmp_path, monkeypatch):
     seen = []

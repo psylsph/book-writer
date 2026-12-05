@@ -461,6 +461,11 @@ def _request(messages, agent="writer", model=None, json_mode=False):
     Returns (text, finish_reason); finish_reason is None when the server
     doesn't report one. Raises like generate(). json_mode asks the server
     for a JSON object when llm.json_mode is on (object-returning calls only).
+
+    A reply that hits the length limit with almost no answer is retried once
+    with thinking off: some thinking models (measured on Gemma 4 Vain 26B)
+    spend the whole budget in reasoning_content and never start the answer,
+    which made every review and one chapter revision come back a fragment.
     """
     cfg = get_config()
     llm_cfg = cfg["llm"]
@@ -510,7 +515,9 @@ def _request(messages, agent="writer", model=None, json_mode=False):
 
     last_error = None
     server_side = False  # True when the endpoint itself is down/unready
-    for attempt in range(retries + 1):
+    attempt = 0
+    thought_only = False  # one thinking-off retry after a starved reply
+    while attempt <= retries:
         started = time.time()
         try:
             response = post()
@@ -549,6 +556,22 @@ def _request(messages, agent="writer", model=None, json_mode=False):
                 # Some servers leak the reasoning block into 'content';
                 # never let it reach the book text.
                 content = strip_reasoning(content)
+                if (not thought_only and finish == "length"
+                        and len(content.split()) < 150
+                        and payload.get("chat_template_kwargs", {})
+                        .get("enable_thinking")):
+                    # The budget went on thinking and the answer never began
+                    # (chapters came back as 64-word fragments). Ask again with
+                    # thinking off rather than stitch up a fragment.
+                    thought_only = True
+                    # rebound, not mutated: tests keep the sent payloads
+                    payload = {**payload, "chat_template_kwargs": {
+                        "enable_thinking": False}}
+                    print(f"[LLM] The {agent} reply hit the length limit "
+                          f"after only {len(content.split())} words of "
+                          "answer (the rest was thinking); retrying once "
+                          "with thinking off.")
+                    continue
                 _record(agent, time.time() - started, usage, prompt_chars)
                 return content.strip(), finish
             last_error = RuntimeError(
@@ -612,6 +635,7 @@ def _request(messages, agent="writer", model=None, json_mode=False):
             print(f"[LLM] {last_error} -- retrying in {wait}s "
                   f"({attempt + 1}/{retries})")
             time.sleep(wait)
+        attempt += 1
 
     if server_side and last_error is not None:
         raise EndpointUnavailable(str(last_error)) from last_error
