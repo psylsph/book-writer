@@ -360,6 +360,7 @@ uv run main.py --demo 2   # same, but only the first 2 chapters
 | `--plan-only` | Stop after the seed review, story bible and outline. Rerun without it to write the book; it continues from that plan. |
 | `--seed-review MODE` | Override `book.seed_review` for this run: `ask`, `warn`, `auto` or `off`. See [Seed review](#seed-review). |
 | `--no-resume` | Ignore the saved run and start over from the seed. See [Resume](#resume). |
+| `--mcp` | Run as an MCP server on stdio instead of writing a book, so an agent can drive the writer. See [MCP server](#mcp-server-optional). |
 | `-h`, `--help` | Show the built-in help. |
 
 With no seed option the bundled example is used — unless an interrupted run is
@@ -656,6 +657,68 @@ flowchart TD
   removed from each run's `config.yaml` and handed to the run through its
   environment (`LLM_API_KEY`), and the page only downloads the files it lists
   (the book, seed, bible, EPUB and chapters), never a run's config or state.
+
+## MCP server (optional)
+
+`main.py --mcp` serves the book writer to an agent (Hermes Agent, Claude Code,
+any MCP client) over the Model Context Protocol's stdio transport. It needs
+the same `web` extra as the GUI, because it is a second front end on the
+GUI's job layer: a book an agent starts runs as its own `main.py` under
+`output/web/<run>/`, appears in the web GUI, and keeps being written after
+the agent disconnects. Only one book is written at a time across both.
+
+| Tool | What it does |
+|---|---|
+| `get_config` | Defaults and the per-book `settings` start_book accepts (optionally the endpoint's models). |
+| `list_books` | Every run with its state, title and chapter counts. |
+| `start_book` | Start a book from a seed (`chapters`, `model`, `plan_only`, `seed_review`, `settings`); returns the run id at once. |
+| `resume_book` | Continue a stopped, interrupted or plan-only run. |
+| `book_status` | State, per-chapter progress, ETA and the readable files. |
+| `read_log` | The run's console output: the tail, or from an index on. |
+| `get_question` / `answer_question` | The seed review's pending question and its answer (`answers` for a form). |
+| `stop_book` | Stop a run; the partial book is saved for `resume_book`. |
+| `read_file` | A listed text output (book, seed, bible, chapters, reports) in slices. |
+| `make_epub` | Build the EPUB and return its path. |
+
+A book takes hours, so nothing waits: the agent starts it, then polls
+`book_status`. With `seed_review: ask` the review waits for
+`answer_question`; a question nobody answers within 15 minutes
+(`BOOKWRITER_ASK_TIMEOUT`) keeps the seed as written.
+
+Hermes Agent (`~/.hermes/config.yaml`):
+
+```yaml
+mcp_servers:
+  bookwriter:
+    command: uv
+    args: ["run", "--directory", "/path/to/Multi-Agent-Book-Writer",
+           "--extra", "web", "main.py", "--mcp"]
+```
+
+Claude Code: `claude mcp add bookwriter -- uv run --directory
+/path/to/Multi-Agent-Book-Writer --extra web main.py --mcp`.
+
+**Over the network (Docker).** The web GUI also serves the same tools as MCP
+Streamable HTTP at `POST /mcp` (plain JSON replies, no sessions), so the
+container from [Docker](#docker) is an MCP server for any machine that can
+reach port 8000 — and books it starts live in the container, independent of
+the agent's session:
+
+```yaml
+mcp_servers:
+  bookwriter:
+    url: http://<host>:8000/mcp
+    # with BOOKWRITER_TOKEN set:
+    # headers:
+    #   X-Bookwriter-Token: ${BOOKWRITER_TOKEN}
+```
+
+Like the GUI it has no accounts: on a network you don't trust, set
+`BOOKWRITER_TOKEN`.
+
+New runs copy the repository's `config.yaml` (or `BOOKWRITER_CONFIG`, or
+`--config FILE` after `--mcp`) and land in `output/web/` (or
+`BOOKWRITER_WEB_OUTPUT`). Run deletion is left to the GUI.
 
 ## Docker
 

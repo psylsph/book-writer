@@ -23,6 +23,7 @@ uv run main.py --help      # the pipeline CLI
 uv run make_epub.py --help # finished chapters -> EPUB (no LLM)
 uv run --extra web uvicorn web.app:app --port 8000   # web GUI
 uv sync --extra web        # ... needs the optional extra
+uv run --extra web main.py --mcp   # MCP server on stdio (for Hermes etc.)
 ```
 
 CI (`.github/workflows/tests.yml`) runs `uv sync --locked --extra web`, ruff,
@@ -66,7 +67,9 @@ tests/             pytest; tests/fake_llm.py is an in-process fake OpenAI server
 seeds/             SEED_SCHEMA.md (format) and example_seed.md
 web/               optional GUI: app.py runs one `main.py` subprocess per book
                    (own output dir; job/ holds its journal, seed, log, questions,
-                   child.py records the exit status), static/index.html is the page
+                   child.py records the exit status), static/index.html is the page;
+                   mcp_server.py is `main.py --mcp`: a stdlib MCP (stdio JSON-RPC)
+                   front end on the same job functions, for agents
 Dockerfile         CLI + web GUI image; docker-compose.yml mounts config/output
 ```
 

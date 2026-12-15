@@ -57,6 +57,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from shared import book_html, epub, webanswer
+from web import mcp_server
 from shared.config_schema import DEFAULTS as CONFIG_DEFAULTS
 # pure helpers, no pipeline state: the URL and key exactly as the CLI reads them
 from shared.llm_client import (LLM_URL_ENV, SEARXNG_URL_ENV,  # noqa: F401
@@ -1146,6 +1147,37 @@ def api_book(run_id: str):
                     headers={"Content-Disposition":
                              f'inline; filename="{book_html.slug(title)}'
                              f'.html"'})
+
+
+# ---------------------------------------------------------------- MCP
+
+@app.post("/mcp")
+async def mcp_http(request: Request):
+    """MCP over Streamable HTTP, for agents on another machine or outside
+    this container: the same tools as `main.py --mcp` (web/mcp_server.py).
+
+    Every reply is one JSON body (the transport allows that instead of an SSE
+    stream: no tool streams or calls back). Stateless, so no session id; the
+    token middleware above guards it like /api/ (X-Bookwriter-Token header).
+    Tools run in a worker thread: stop_book and make_epub block for seconds.
+    """
+    try:
+        message = await request.json()
+    except ValueError:
+        return JSONResponse(mcp_server._error(None, -32700, "parse error"), 400)
+    batch = message if isinstance(message, list) else [message]
+    replies = await asyncio.to_thread(
+        lambda: [r for r in map(mcp_server.handle, batch) if r is not None])
+    if not replies:                         # only notifications: accepted
+        return Response(status_code=202)
+    return JSONResponse(replies if isinstance(message, list) else replies[0])
+
+
+@app.get("/mcp")
+@app.delete("/mcp")
+def mcp_no_stream():
+    # no server-initiated stream and no sessions to end (see mcp_http)
+    return Response(status_code=405, headers={"Allow": "POST"})
 
 
 @app.get("/")

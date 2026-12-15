@@ -543,7 +543,18 @@ def main():
     parser.add_argument("--no-resume", action="store_true",
                         help="ignore any saved run and restart "
                              "from the seed prompt")
+    parser.add_argument("--mcp", action="store_true",
+                        help="run as an MCP server on stdio for an agent "
+                             "(Hermes, Claude, ...) instead of writing a book; "
+                             "needs the web extra. --config sets the base "
+                             "config new runs copy")
     args = parser.parse_args()
+
+    if args.mcp:
+        # Before anything prints: stdout is the MCP protocol channel.
+        from web import mcp_server
+        sys.exit(mcp_server.serve(
+            config=args.config if args.config != "config.yaml" else None))
 
     num_chapters = args.chapters if args.chapters is not None else args.n
 
