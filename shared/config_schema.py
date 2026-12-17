@@ -14,17 +14,18 @@ KNOWN_KEYS = {
     "book": {
         "auto_chapters", "min_chapters", "max_chapters", "num_chapters",
         "words_per_chapter", "word_count_tolerance", "revision_rounds",
-        "extra_length_rounds", "max_length_ratio", "review_as_you_go",
-        "review_checks",
+        "extra_length_rounds", "max_length_ratio", "redraft_on_rejection",
+        "review_as_you_go",
+        "plan_critique", "final_read", "review_checks",
         "repetition_lint", "name_lint_ignore", "summary_window",
         "extraction_checks", "seed_review", "seed_questions", "seed_auto_rounds",
-        "style",
+        "style", "genre_profile", "final_read_fixes", "revision_mode",
     },
     "llm": {
         "base_url", "model", "api_key", "timeout", "retries",
         "endpoint_wait", "max_tokens", "reasoning_effort",
         "enable_thinking", "stream", "stream_max_seconds", "context_window",
-        "json_mode", "sampling",
+        "json_mode", "sampling", "seed",
     },
     "output": {"directory", "filename", "overwrite", "interim", "log"},
     "web_search": {
@@ -52,6 +53,9 @@ DEFAULTS = {
         "extra_length_rounds": 2,
         "max_length_ratio": 1.5,
         "review_as_you_go": False,
+        "redraft_on_rejection": True,   # one fresh draft when revising made it worse
+        "plan_critique": True,          # one reflection pass over the outline
+        "final_read": True,             # whole-book report after the last edit
         "review_checks": None,          # None = every check
         "repetition_lint": True,
         "name_lint_ignore": [],
@@ -61,6 +65,9 @@ DEFAULTS = {
         "seed_questions": 5,
         "seed_auto_rounds": 5,
         "style": {},                    # {} = no style checks (see README)
+        "genre_profile": "",            # "" = no profile (shared/genre_profiles.json)
+        "revision_mode": "edits",       # "rewrite": the whole chapter each round
+        "final_read_fixes": 0,          # 0 = the whole-book read only reports
     },
     "llm": {
         "base_url": "http://localhost:11434",
@@ -70,13 +77,14 @@ DEFAULTS = {
         "retries": 2,
         "endpoint_wait": 300,           # s to wait for a downed server
         "max_tokens": None,
-        "reasoning_effort": "",         # "", low, medium, xhigh
+        "reasoning_effort": "",         # "", low, medium, high, xhigh
         "enable_thinking": None,        # None = don't send it
         "stream": False,
         "stream_max_seconds": None,     # cap on one streamed reply; None = no cap
         "context_window": None,         # tokens; None = no guard
         "json_mode": False,
         "sampling": {},                 # {} = send no sampler fields
+        "seed": None,                   # None = no seed sent (not repeatable)
     },
     "output": {
         "directory": "output",
@@ -111,7 +119,7 @@ AGENTS = ("seed_reviewer", "architect", "planner", "researcher", "verifier", "wr
           "extractor",
           "reviewer", "knowledge", "editor")
 AGENT_KEYS = {"model", "temperature", "enabled", "reasoning_effort",
-              "enable_thinking", "max_tokens", "sampling"}
+              "enable_thinking", "max_tokens", "sampling", "seed"}
 # Only these stages are optional, so only they have an off switch.
 ENABLE_HONOURED = {"researcher", "reviewer", "editor"}
 
@@ -119,7 +127,8 @@ ENABLE_HONOURED = {"researcher", "reviewer", "editor"}
 # them is reported instead of silently doing nothing.
 STYLE_KEYS = {
     "enabled", "banned_phrases", "max_phrase_hits",
-    "max_hedges_per_1000", "min_sentence_cv", "pov", "min_pov_share",
+    "max_hedges_per_1000", "min_sentence_cv", "max_slop_index",
+    "max_staccato_index", "pov", "min_pov_share",
     "tense", "min_tense_share", "spelling",
 }
 SAMPLING_KEYS = (
@@ -214,11 +223,12 @@ def problems(cfg):
 # are numbers.
 OPTIONAL_NUMBERS = {
     ("llm", "max_tokens"), ("llm", "context_window"),
-    ("llm", "stream_max_seconds"),
+    ("llm", "stream_max_seconds"), ("llm", "seed"),
 }
 STYLE_NUMBERS = {"max_phrase_hits", "max_hedges_per_1000", "min_sentence_cv",
+                 "max_slop_index", "max_staccato_index",
                  "min_pov_share", "min_tense_share"}
-AGENT_NUMBERS = {"temperature", "max_tokens"}
+AGENT_NUMBERS = {"temperature", "max_tokens", "seed"}
 _TRUE, _FALSE = {"true", "yes", "on", "1"}, {"false", "no", "off", "0"}
 
 

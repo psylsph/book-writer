@@ -77,7 +77,7 @@
     background: var(--muted); margin-right: 5px; vertical-align: middle;
   }
   #run-list .dot.running { background: var(--ok); }
-  #run-list .dot.interrupted { background: var(--warn); }
+  #run-list .dot.interrupted, #run-list .dot.paused { background: var(--warn); }
   #run-list .dot.finished { background: var(--accent); }
   section {
     padding: 16px calc(var(--pad-x) + var(--safe-right)) 48px
@@ -358,7 +358,8 @@ async function api(path, options) {
   });
   if (!res.ok) {
     let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch (_) {}
+    // FastAPI errors carry `detail`; the answer route's own body `error`
+    try { const body = await res.json(); detail = body.detail || body.error || detail; } catch (_) {}
     throw new Error(detail);
   }
   return res.status === 204 ? null : res.json();
@@ -391,6 +392,8 @@ function setPill(state, exitCode) {
     pill.textContent = 'finished'; pill.classList.add('done');
   } else if (state === 'interrupted') {
     pill.textContent = 'interrupted'; pill.classList.add('interrupted');
+  } else if (state === 'paused') {
+    pill.textContent = 'paused'; pill.classList.add('interrupted');
   } else {
     pill.textContent = state; pill.classList.add('failed');
   }
@@ -400,6 +403,7 @@ function runLabel(run) {
   const counts = run.counts || {};
   if (run.state === 'running') return 'writing';
   if (run.state === 'interrupted') return 'interrupted';
+  if (run.state === 'paused') return `paused at ${counts.edited || 0}/${counts.planned || 0}`;
   return `${counts.edited || 0}/${counts.planned || 0} edited`;
 }
 
@@ -474,6 +478,10 @@ function renderStatus(status) {
     notice.textContent = 'This book stopped before finishing (the server '
       + 'restarted, or it was closed). Press Resume book to continue from the '
       + 'last saved step — any question it asked is asked again.';
+    notice.hidden = false;
+  } else if (status.state === 'paused') {
+    notice.textContent = `Paused after chapter ${status.stop_after}, as asked. `
+      + 'Read the chapters so far, then press Resume book to write the rest.';
     notice.hidden = false;
   } else if (status.state === 'finished' && status.exit_code) {
     notice.textContent = `This book was stopped (exit code ${status.exit_code}). `

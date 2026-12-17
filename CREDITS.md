@@ -46,6 +46,16 @@ The parts that make it usable for a real book, rather than a demonstration:
   "this model is better" is a measurement rather than a feeling.
 - **1,009 offline tests** that need no model, network or Docker.
 
+## Borrowed data and ideas
+
+- **Slop lists** (`shared/slop_lists.json`): the word, bigram and trigram
+  stock-phrase lists from
+  [EQ-bench/longform-writing-bench](https://github.com/EQ-bench/longform-writing-bench)
+  (`data/slop_list*.json`), MIT licensed, Copyright (c) S.J. Paech. The weighted
+  scoring (word 1, bigram 2, trigram 8, per 1000 words) is theirs too. The plan
+  critique and the whole-book read were modelled on the same benchmark's
+  critique and final-judging passes; the implementation here is new.
+
 ## Licence
 
 MIT, as it was before, and the copyright notice in [`LICENSE.txt`](LICENSE.txt)

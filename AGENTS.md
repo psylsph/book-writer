@@ -18,6 +18,7 @@ sequential pipeline, two runtime dependencies (`requests`, `PyYAML`). An optiona
 ```sh
 uv sync                    # install (creates .venv)
 uv run pytest -q           # full suite: offline, ~1s, no LLM/network/Docker
+uv run pytest -q --cov     # the same with the coverage floor CI enforces
 uv run ruff check .        # lint (bug-catching rules only; CI runs it)
 uv run main.py --help      # the pipeline CLI
 uv run make_epub.py --help # finished chapters -> EPUB (no LLM)
@@ -26,8 +27,9 @@ uv sync --extra web        # ... needs the optional extra
 uv run --extra web main.py --mcp   # MCP server on stdio (for Hermes etc.)
 ```
 
-CI (`.github/workflows/tests.yml`) runs `uv sync --locked --extra web`, ruff,
-then pytest on Python 3.11, 3.12 and 3.13 (the extra is installed so the web
+CI (`.github/workflows/tests.yml`) runs `uv lock --check`, `uv sync --locked --extra web`, ruff,
+then pytest with a coverage floor (`[tool.coverage.report] fail_under` in
+`pyproject.toml`) on Python 3.11, 3.12 and 3.13 (the extra is installed so the web
 GUI tests are not skipped). Keep `uv.lock` in sync: add dependencies with
 `uv add` and prefer the standard library.
 
@@ -46,14 +48,25 @@ agents/            one module per pipeline stage
   reviewer.py      LLM review: continuity / outline / constraints -> JSON verdict
   knowledge_check.py  one narrow call per recorded secret: who acts on it untold
                    (a reviewer check, run as its own `knowledge` agent)
+  canon_check.py   the brief's firm facts (listed once, kept in the bible) and one
+                   narrow call per fact a chapter touches (reviewer check `canon`)
   editor.py        step 5: lint -> review -> bounded revise loop -> polish -> save book
+  rework.py        `--rework N`: one written chapter changed as the author asks
+                   (not a pipeline stage; the MCP rework_chapter tool runs it)
 shared/
   story.py         the run's story record: one dict every stage mutates (see invariants)
   llm_client.py    config loading + the ONLY HTTP path to the LLM (retries, waits, stats)
   llm_utils.py     JSON extraction, output cleanup, deterministic seed parsing
   prompts.py       system prompts for every agent; with_bible() appends the bible
   story_state.py   chronology merge/render, name canonicalisation (pure)
-  consistency.py   deterministic lint: banned words, quotas, names, word count, repetition
+  story_calendar.py dates/times/ages/durations per chapter, checked across chapters,
+                   and the clock within one chapter (pure)
+  setups.py        details planted for later and their pay-offs (pure)
+  stale_facts.py   number facts a rework changed, and where the old ones remain (pure)
+  genre.py         book.genre_profile: profiles in genre_profiles.json (data) feed the
+                   seed review, writer/reviser/reviewer prompts and book defaults
+  consistency.py   deterministic lint: banned words, quotas, names, word count, repetition,
+                   recurring gestures
   extraction_checks.py  grounding/death checks on extracted story state (pure)
   scene_checks.py  cast (outline's people per chapter), county, British spelling (pure)
   web_search.py    SearXNG client, query filtering, verdict validation, Docker helper
@@ -62,7 +75,8 @@ shared/
   config_schema.py known config keys; warns about typos
   runlog.py, epub.py
 tools/             offline-from-the-pipeline evaluation harnesses (reviewer, extractor,
-                   verdict, style) run against real models; not part of a book run
+                   verdict, style) run against real models; eval_stats.py holds the
+                   bootstrap intervals they report. Not part of a book run
 tests/             pytest; tests/fake_llm.py is an in-process fake OpenAI server
 seeds/             SEED_SCHEMA.md (format) and example_seed.md
 web/               optional GUI: app.py runs one `main.py` subprocess per book

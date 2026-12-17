@@ -53,6 +53,31 @@ def _balanced_end(text, start, open_ch, close_ch):
     return None
 
 
+def extract_json_list(text, key):
+    """A list a reply carries either wrapped in an object ({key: [...]}) or
+    bare ([...]), whichever the reply opens with.
+
+    A JSON-mode grammar (llm.json_mode) can only produce an object, so the
+    prompts for list replies ask for the wrapper; a model that answers with a
+    bare array anyway is still read. An object that holds exactly one list
+    under another key is read too ({"items": [...]}). Raises ValueError like
+    extract_json when there is no list."""
+    cleaned = strip_code_fences(text)
+    first_obj, first_arr = cleaned.find("{"), cleaned.find("[")
+    if first_obj != -1 and (first_arr == -1 or first_obj < first_arr):
+        try:
+            data = extract_json(cleaned, expect="object")
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get(key), list):
+                return data[key]
+            lists = [v for v in data.values() if isinstance(v, list)]
+            if len(lists) == 1:
+                return lists[0]
+    return extract_json(cleaned, expect="array")
+
+
 def extract_json(text, expect="object"):
     """Extract and parse the first JSON object or array from LLM output.
 
@@ -178,6 +203,14 @@ _CHAR_LINE_RE = re.compile(
     r"^(?:[-*\u2022]\s*|\d+[.)]\s*)?\*\*(.+?)\*\*\s*"
     r"(?:\((.+?)\))?\s*[-\u2013\u2014:]\s*(.+)$"
 )
+# '- Nell Hartigan: 36, ...' / '- Theo Ashworth (Gabriel's brother) - ...': a
+# bullet whose text before the separator is a name of one to four capitalised
+# words (with de/van/von-style particles). Same groups as _CHAR_LINE_RE.
+_PLAIN_CHAR_LINE_RE = re.compile(
+    r"^(?:[-*\u2022]\s+|\d+[.)]\s+)"
+    r"((?:[A-Z][\w'\u2019.-]*|de|van|von|der|la|le|du|da|di|del|bin|al)"
+    r"(?:\s+(?:[A-Z][\w'\u2019.-]*|de|van|von|der|la|le|du|da|di|del|bin|al)){0,3})"
+    r"\s*(?:\((.+?)\))?\s*(?::|\s[-\u2013\u2014])\s*(.+)$")
 _HEADING_RE = re.compile(r"^#{1,6}\s")
 # A bullet marker. A '*' followed by another '*' opens bold text, not a bullet
 # ("**POV** - single" lost its first star and stopped matching anything).
@@ -221,18 +254,25 @@ def find_aliases(qualifier, description):
 def extract_seed_characters(seed_text):
     """Deterministically extract '**Name** - description' bullets from a
     Characters section. Wrapped continuation lines are joined onto the
-    description. Returns a list of {name, role, description}."""
+    description. Returns a list of {name, role, description}.
+
+    A section with no bold name at all is read as plain '- Name: description'
+    bullets instead: a seed that wrote its cast that way had none of it taken
+    verbatim. Mixed with bold names, plain bullets stay description lines."""
     characters = []
     for title, body in split_sections(seed_text):
         if "character" not in title.lower():
             continue
+        plain = not any(_CHAR_LINE_RE.match(line.strip())
+                        for line in body.splitlines())
         current = None
         for line in body.splitlines():
             stripped = line.strip()
             if _HEADING_RE.match(stripped):        # e.g. '### The trio'
                 current = None
                 continue
-            m = _CHAR_LINE_RE.match(stripped)
+            m = _CHAR_LINE_RE.match(stripped) or (
+                plain and _PLAIN_CHAR_LINE_RE.match(stripped))
             if m:
                 name = m.group(1).strip()
                 desc = (m.group(3) or "").strip()
@@ -284,12 +324,18 @@ def render_bible(bible):
         return "(no story bible available)"
 
     char_lines = "\n".join(
-        "- {name}{role}{desc}".format(
+        "- {name}{role}{desc}{voice}".format(
             name=c.get("name", "?")
             + (f" (also called {', '.join(c['aliases'])})"
                if c.get("aliases") else ""),
             role=f" ({c['role']})" if c.get("role") else "",
             desc=f": {c['description']}" if c.get("description") else "",
+            # one sample line beats three adjectives for keeping a character
+            # sounding like themselves from chapter to chapter
+            # ...but the writer copied samples verbatim, stale facts and all,
+            # so the label says what a sample is for
+            voice=(f"\n  Voice (how they talk; never quote it): {c['voice']}"
+                   if c.get("voice") else ""),
         )
         for c in bible.get("characters") or []
     )
@@ -390,11 +436,18 @@ _OUTLINE_ENTRY_RE = re.compile(r"^\s*(?:[-*+]\s+|#+\s*)?(?:\*\*)?chapter\s+\w+",
                                re.I)
 
 
+_COUNT_WORDS = ("one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+                "twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+                "nineteen|twenty|twenty-\\w+|thirty")
+_CHAPTER_COUNT_RE = re.compile(r"\b(\d{1,3}|(?i:" + _COUNT_WORDS + r"))\s+chapters\b",
+                               re.I)
+
+
 def _states_chapter_length(text):
     return any(p.search(text) for p in _CHAPTER_WORDS_RES)
 
 
-def strip_chapter_length(seed_text):
+def strip_chapter_length(seed_text, keep_count=True):
     """The seed with every per-chapter length statement taken out, and the
     pieces removed. Returns (text, removed).
 
@@ -440,6 +493,13 @@ def strip_chapter_length(seed_text):
                     label and _states_chapter_length(label + " " + piece)
                     and not kept):
                 removed.append(piece.strip())
+                # "Eight chapters of about 2,000 words each.": the length
+                # goes, the chapter count is the author's and stays (cut with
+                # it, the seed review saw no stated size at all)
+                count = keep_count and _CHAPTER_COUNT_RE.search(piece)
+                if count:
+                    kept.append(count.group(1)[0].upper() + count.group(1)[1:]
+                                + " chapters.")
             else:
                 kept.append(piece.strip())
         if kept:

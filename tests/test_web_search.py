@@ -1042,3 +1042,46 @@ def test_tinyfish_errors_are_explained(tmp_path, monkeypatch, status, fragment):
     monkeypatch.setenv("TINYFISH_API_KEY", "k")
     with pytest.raises(web_search.SearchError, match=fragment):
         web_search.search("q")
+
+
+# ------------------------------------- atomic claims, wrapped JSON (roadmap)
+
+@pytest.mark.parametrize("claim, expected", [
+    ("An 1870s palm house is glazed with replaceable panes, with toughened "
+     "or safety glass options",
+     "An 1870s palm house is glazed with replaceable panes."),
+    ("Probate in England takes about nine months; executors may sell earlier.",
+     "Probate in England takes about nine months."),
+    ("Victorian palm houses were glazed with overlapping panes.",
+     "Victorian palm houses were glazed with overlapping panes."),
+    ("Kew's Palm House, which was built in 1848, is listed",      # too short
+     "Kew's Palm House, which was built in 1848, is listed"),
+])
+def test_compound_claims_are_cut_to_one_fact(claim, expected):
+    assert researcher.atomic_claim(claim) == expected
+
+
+def test_the_claim_list_and_verdicts_are_asked_for_as_json_objects(
+        tmp_path, monkeypatch):
+    wrapped = json.dumps({"verdicts": json.loads(_verdict())})
+    _, calls, searched = _research_setup(
+        tmp_path, monkeypatch, proposed={"claims": PROPOSED}, verdicts=wrapped)
+    researcher.run_researcher()
+    assert searched == ["how hospital wards triage"]
+    plan = next(c for c in calls if "fact-check a novel" in c["prompt"])
+    verify = next(c for c in calls if "CLAIMS TO VERIFY" in c["prompt"])
+    assert plan["json_mode"] is True and verify["json_mode"] is True
+    assert '{"claims": [' in plan["prompt"] and "ONE simple" in plan["prompt"]
+    assert "SUPPORTED: Hospital wards triage" in _brief_prompt(calls)
+
+
+def test_a_compound_proposed_claim_is_searched_as_one_fact(tmp_path,
+                                                          monkeypatch):
+    proposed = [{"claim": "Hospital wards triage patients on arrival, with "
+                          "nurses using a five-level scale",
+                 "query": "how hospital wards triage"}]
+    _, calls, _ = _research_setup(tmp_path, monkeypatch, proposed=proposed)
+    researcher.run_researcher()
+    verify = next(c for c in calls if "CLAIMS TO VERIFY" in c["prompt"])
+    assert "Hospital wards triage patients on arrival." in verify["prompt"]
+    assert "five-level" not in verify["prompt"]

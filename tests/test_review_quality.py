@@ -96,9 +96,15 @@ def test_constraint_issue_is_reported(tmp_path, monkeypatch):
     assert verdict == "revise" and issues[0]["type"] == "constraint"
 
 
-def test_unknown_check_names_fall_back_to_all(tmp_path, monkeypatch):
+def test_unknown_check_names_fall_back_to_the_defaults(tmp_path, monkeypatch):
     _config(tmp_path, "  review_checks: [vibes]\n")
-    assert reviewer.enabled_checks() == reviewer.ALL_CHECKS
+    assert reviewer.enabled_checks() == reviewer.DEFAULT_CHECKS
+    # canon is opt-in: it cost ~2.5 minutes a chapter and confirmed nothing
+    # on chapters 4-8 of run 20261216-203504-61f7
+    assert "canon" in reviewer.ALL_CHECKS
+    assert "canon" not in reviewer.DEFAULT_CHECKS
+    _config(tmp_path, "  review_checks: [knowledge, canon]\n")
+    assert reviewer.enabled_checks() == ("knowledge", "canon")
     _config(tmp_path, "  review_checks: constraints\n")     # a bare string
     assert reviewer.enabled_checks() == ("constraints",)
 
@@ -367,3 +373,96 @@ def test_a_server_outage_during_the_knowledge_check_still_aborts(tmp_path,
     monkeypatch.setattr(knowledge_check, "generate_with_wait", down)
     with pytest.raises(EndpointUnavailable):
         reviewer.run_reviewer(2, "Ch2", KNOW_DRAFT)
+
+
+# -------------------------------------------------- whole-book read, --recheck
+
+def test_recheck_reports_without_rewriting(tmp_path, monkeypatch):
+    _config(tmp_path)
+    set_story("final", {1: "A draft."})
+    reply = Reply({"verdict": "revise", "issues": [
+        {"type": "outline_gap", "description": "the letter is never found",
+         "fix": "add a short discovery"}]})
+    monkeypatch.setattr(reviewer, "generate_with_wait", reply)
+    assert reviewer.recheck_book() == 0
+    report = (tmp_path / "out" / "interim" / "recheck_report.md").read_text()
+    assert "Findings: 1" in report and "Chapter 1" in report
+    assert (tmp_path / "out" / "interim" / "recheck_chapter_01.md").exists()
+    assert not (tmp_path / "out" / "interim" / "review_chapter_01.md").exists()
+    assert STORY["final"] == {1: "A draft."}
+
+
+def test_the_whole_book_read_is_saved_and_not_repeated(tmp_path, monkeypatch):
+    _config(tmp_path)
+    set_story("final", {1: "one.", 2: "two.", 3: "three."})
+    calls = []
+
+    def fake(prompt, **kw):
+        calls.append(prompt)
+        return "The arc holds."
+
+    monkeypatch.setattr(editor, "generate_prose", fake)
+    assert editor.final_read(STORY["final"]) == "The arc holds."
+    assert editor.final_read(STORY["final"]) == "The arc holds."
+    assert len(calls) == 1
+    report = (tmp_path / "out" / "interim" / "final_read.md").read_text()
+    assert "# Final read" in report and "The arc holds." in report
+
+
+def test_the_whole_book_read_waits_for_every_chapter(tmp_path, monkeypatch):
+    _config(tmp_path)
+    set_story("final", {1: "one.", 2: "two."})
+    calls = []
+    monkeypatch.setattr(editor, "generate_prose",
+                        lambda p, **k: calls.append(p) or "x")
+    assert editor.final_read(STORY["final"]) is None
+    assert calls == []
+
+
+def test_the_whole_book_read_can_be_switched_off(tmp_path, monkeypatch):
+    _config(tmp_path, book="  final_read: false\n")
+    set_story("final", {1: "one.", 2: "two.", 3: "three."})
+    calls = []
+    monkeypatch.setattr(editor, "generate_prose",
+                        lambda p, **k: calls.append(p) or "x")
+    assert editor.final_read(STORY["final"]) is None
+    assert calls == []
+
+
+def test_a_long_book_is_read_in_parts_and_combined(tmp_path, monkeypatch):
+    _config(tmp_path)
+    set_story("final", {n: ("word " * 40) for n in (1, 2, 3)})
+    monkeypatch.setattr(editor, "_final_read_budget", lambda: 300)
+    calls = []
+
+    def fake(prompt, **kw):
+        calls.append(prompt)
+        return "combined report" if "PART REPORTS" in prompt else "part report"
+
+    monkeypatch.setattr(editor, "generate_prose", fake)
+    assert editor.final_read(STORY["final"]) == "combined report"
+    assert len(calls) == 4          # three parts, then the combination
+    assert "PART REPORTS" in calls[-1]
+
+
+def test_a_chapter_longer_than_the_budget_is_read_in_pieces(tmp_path,
+                                                           monkeypatch):
+    # a 3,000-word chapter on a 4k window: as one block every request
+    # overflowed, and the failed read was paid for again on every run
+    _config(tmp_path)
+    set_story("chapters", [{"number": 1, "title": "Long"}])
+    body = "\n\n".join("word " * 60 for _ in range(10))
+    monkeypatch.setattr(editor, "_final_read_budget", lambda: 1000)
+    chunks = editor._book_chunks([(1, "Long", body)])
+    blocks = [block for chunk in chunks for _, _, block in chunk]
+    assert len(chunks) > 1
+    assert all(sum(len(b) for _, _, b in chunk) <= 1000 for chunk in chunks)
+    assert "## Chapter 1: Long (continued)" in blocks[1]
+    text = " ".join(b.split("\n\n", 1)[1] for b in blocks)
+    assert text.split() == body.split()             # nothing dropped
+
+
+def test_the_read_budget_fits_a_small_context_window(tmp_path):
+    _config(tmp_path)
+    editor.get_config()["llm"]["context_window"] = 4096
+    assert editor._final_read_budget() < 4096 * 3.5 * 0.6

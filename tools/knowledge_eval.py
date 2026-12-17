@@ -30,6 +30,7 @@ from agents import knowledge_check, reviewer  # noqa: E402
 from shared import llm_client  # noqa: E402
 from shared.story import reset_story, set_story  # noqa: E402
 from shared.story_state import merge_states  # noqa: E402
+from tools.eval_stats import rate_ci  # noqa: E402
 from tools.knowledge_cases import cases  # noqa: E402
 from tools.reviewer_cases import (BIBLE, BRIEF, CHAPTERS, NUMBER,  # noqa: E402
                                   TITLE, chronology)
@@ -53,10 +54,13 @@ def summarize(runs, seconds, unreadable):
 
     return {
         "recall": rate(sum(r["outcome"] == "hit" for r in errors), len(errors)),
+        "recall_ci": rate_ci([r["outcome"] == "hit" for r in errors]),
         "hits": sum(r["outcome"] == "hit" for r in errors),
         "errors": len(errors),
         "false_positive_rate": rate(
             sum(r["outcome"] == "false_positive" for r in clean), len(clean)),
+        "false_positive_ci": rate_ci(
+            [r["outcome"] == "false_positive" for r in clean]),
         "false_positives": sum(r["outcome"] == "false_positive" for r in clean),
         "unreadable": unreadable,
         "sec_per_chapter": seconds / len(runs) if runs else 0.0,
@@ -116,9 +120,12 @@ def run_target(label, url, model, chapters, opts, runs=1, verbose=False):
     return summarize(results, time.time() - started, len(unreadable))
 
 
-COLUMNS = [("recall", "recall", "{:.2f}"), ("hits", "(hit)", "{}"),
+COLUMNS = [("recall", "recall", "{:.2f}"),
+           ("recall_ci", "95% CI", "{}"),
+           ("hits", "(hit)", "{}"),
            ("errors", "(of)", "{}"),
            ("false_positive_rate", "FALSE POS", "{:.2f}"),
+           ("false_positive_ci", "95% CI", "{}"),
            ("false_positives", "(count)", "{}"),
            ("unreadable", "unreadable", "{}"),
            ("sec_per_chapter", "s/chapter", "{:.1f}")]

@@ -427,3 +427,77 @@ def test_strip_chapter_length_takes_out_only_the_length():
                  "Kirsty was the first to arrive; she wrote 300 words of notes.",
                  "Chapter 3 is set in 1750."):
         assert strip(keep) == (keep, [])
+
+
+def test_chapters_written_as_headings_are_the_outline():
+    # a seed wrote "### Chapter 1: Broken Panes" with the summary below; read
+    # as part labels, no chapter was found and the planner wrote its own plan
+    seed = """# Glass
+
+## Outline
+
+### Part One
+
+### Chapter 1: Broken Panes
+Early June. Nell arrives
+and surveys the ruin.
+
+### Chapter 2: The Fig Tree
+Gabriel's point of view.
+
+## Length
+
+Two chapters.
+"""
+    chapters = extract_seed_outline(seed)
+    assert [(c["number"], c["title"]) for c in chapters] == [
+        (1, "Broken Panes"), (2, "The Fig Tree")]
+    assert chapters[0]["summary"] == "Early June. Nell arrives and surveys the ruin."
+    assert chapters[0]["part"] == "Part One"
+
+
+def test_a_cast_without_bold_names_is_still_read_verbatim():
+    # a seed wrote "- Nell Hartigan: 36, ..." for every character; with no
+    # bold name none of them was taken from the seed
+    seed = ("## Characters\n\n- Nell Hartigan: 36, a conservator.\n"
+            "  Notices plants before people.\n"
+            "- Jean de la Croix - the priest.\n"
+            "- Theo (Gabriel's brother): impatient.\n")
+    chars = extract_seed_characters(seed)
+    assert [c["name"] for c in chars] == ["Nell Hartigan", "Jean de la Croix",
+                                          "Theo"]
+    assert chars[0]["description"] == ("36, a conservator. Notices plants "
+                                       "before people.")
+    assert "(Gabriel's brother)" in chars[2]["description"]
+
+
+def test_plain_bullets_beside_bold_names_stay_descriptions():
+    chars = extract_seed_characters(
+        "## Characters\n\n- **Ann** - the lead.\n- Likes: tea and rain.\n")
+    assert [c["name"] for c in chars] == ["Ann"]
+
+
+def test_stripping_a_chapter_length_keeps_the_chapter_count():
+    from shared.llm_utils import strip_chapter_length
+    text, removed = strip_chapter_length(
+        "## Length\n\nEight chapters of about 2,000 words each.\n")
+    assert text == "## Length\n\nEight chapters.\n"
+    assert removed == ["Eight chapters of about 2,000 words each."]
+    assert strip_chapter_length("12 chapters at 1,800 words per chapter.")[0] \
+        == "12 chapters."
+    assert strip_chapter_length("Each chapter is about 2,000 words.")[0] == ""
+
+
+# ------------------------------------------------ list replies in an object
+
+def test_extract_json_list_reads_the_wrapper_and_the_bare_array():
+    from shared.llm_utils import extract_json_list
+    assert extract_json_list('{"chapters": [{"title": "A"}]}', "chapters") == [
+        {"title": "A"}]
+    assert extract_json_list('[{"title": "A"}]', "chapters") == [{"title": "A"}]
+    assert extract_json_list('```json\n{"items": [1, 2]}\n```', "claims") == [1, 2]
+    # an array of objects is not mistaken for its first member
+    assert extract_json_list('Here:\n[{"a": 1}, {"a": 2}]', "x") == [
+        {"a": 1}, {"a": 2}]
+    with pytest.raises(ValueError):
+        extract_json_list('{"a": 1, "b": 2}', "claims")

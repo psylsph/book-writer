@@ -28,6 +28,9 @@ DEFAULTS = {
                           # the draft (review as you go; see main.py)
     "chapter_notes": {},  # chapter number -> {drafted_at, edited_at, note}
     "output_path": "", # where the final book was actually written
+    "canon_answers": {},  # (chapter, fact) -> the canon check's last answer,
+                          # reused while the fact's sentences are unchanged;
+                          # this run only, never saved (agents/canon_check.py)
 }
 
 STORY = {}

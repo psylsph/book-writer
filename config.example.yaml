@@ -58,6 +58,13 @@ book:
   # makes one version "worse" than another. 0 = never tighten; values under
   # 1.2 count as 1.2 (the writer is asked for up to 1.2x the target).
   max_length_ratio: 1.5
+  # When a revision is rejected for making the chapter worse, check the
+  # surviving timeline/constraint findings against the chapter's outline
+  # (dropping those that object to the plan itself), then write the chapter
+  # ONCE afresh from its outline. The fresh draft is kept only if it has fewer
+  # problems; otherwise the earlier version ships. Costs up to one more draft
+  # and review per such chapter. false = keep the earlier version, as before.
+  redraft_on_rejection: true
 
   # false: write ALL chapters first, then review/revise/polish them all.
   # true:  write, review and polish ONE chapter at a time, then re-extract its
@@ -67,6 +74,49 @@ book:
   #        don't get a complete draft until the end. Needs the editor enabled.
   review_as_you_go: false
 
+  # One reflection pass over the generated outline: the model names the points
+  # where the plan has fallen into LLM habits (a safe ending, every thread tied
+  # with a bow, a twist that was never set up, a middle that repeats a beat)
+  # and revises only those. Costs one extra planner call; a failed pass keeps
+  # the original outline. The author's own outline is never rewritten.
+  plan_critique: true
+
+  # After the last chapter is edited, read the finished book as a whole and
+  # write interim/final_read.md: arc, pacing, earned character changes,
+  # unresolved threads, repeated beats, whether the ending lands. Report only,
+  # never a rewrite. A book longer than the model's context is read in
+  # consecutive parts and the reports are combined. Costs one or a few calls
+  # once per book (the report is saved in state/ and reused on resume).
+  final_read: true
+
+  # Act on the whole-book report: after final_read, turn its findings into at
+  # most this many targeted chapter reworks (a repeated beat, an unearned
+  # change, a contradicted thread), each done like `main.py --rework N`. A
+  # rework that loses text, garbles words or invents names is not used; the
+  # replaced version is kept in interim/. 0 (the default) = report only.
+  final_read_fixes: 0
+
+  # A genre profile: conventions for one genre, kept as data in
+  # shared/genre_profiles.json. It sets the seed review's scene-length rule
+  # of thumb (a picture book's scenes are 100-500 words, not 1,000-3,000) and
+  # the questions it asks unless the brief settles them (reading age, explicitness, the genre's core
+  # promise), adds a block to the writer, reviser and reviewer prompts, and
+  # defaults min_chapters / max_chapters / words_per_chapter and a few
+  # book.style rules. Anything set here in config.yaml wins over the profile,
+  # and the seed's own notes win over its prompt block. One of: children,
+  # middle_grade, romance, erotica, mystery, thriller. Empty = none (general
+  # fiction, the built-in prompts unchanged). The seed review suggests one when
+  # the brief names a genre or an audience.
+  # genre_profile: romance
+
+  # How a revision fixes the findings: "edits" (default) asks for sentence
+  # edits ({find, replace}) that code applies only where the quoted text is in
+  # the chapter exactly once, so nothing the findings do not name can change;
+  # "rewrite" asks for the whole chapter back each round (the old way). A
+  # length finding is always a rewrite, and so is a round whose edits cannot
+  # be applied. Measured: rewrites left 7 of 8 chapters of a test book worse.
+  revision_mode: edits
+
   # What the reviewer checks in each chapter (any subset, in any order):
   #   continuity  deaths, who has met, timeline, setting against earlier chapters
   #   outline     the chapter delivers the beats its outline entry/brief require
@@ -74,6 +124,12 @@ book:
   #   knowledge   nobody acts on a secret they were never told (a separate narrow
   #               call per recorded secret, agent `knowledge`; the broad review
   #               caught this 1 time in 8, this check every time, at no false alarms)
+  #   canon       (opt-in: add it to the list) nothing contradicts a firm fact of
+  #               your brief (who did what, times, counts, relationships): the facts
+  #               are listed once from the seed, then one narrow call per fact a
+  #               chapter touches (agent `knowledge`). Costs ~2.5 minutes a chapter
+  #               on a local model; on a test book the whole-book read (final_read)
+  #               found more, once
   review_checks: [continuity, outline, constraints, knowledge]
 
   # Reword phrases a chapter reuses from earlier ones (6+ word phrases already
@@ -96,6 +152,15 @@ book:
   #   max_phrase_hits: 1       # allowed occurrences per chapter, per phrase
   #   max_hedges_per_1000: 8   # "seemed to", "somehow", "a sense of", ...
   #   min_sentence_cv: 0.30    # sentence-length variation; flat prose is lower
+  #   max_slop_index: 30       # weighted stock-phrase hits per 1000 words
+  #                            #   (EQ-bench slop lists; on 34 finished chapters
+  #                            #   the median was 7.6, the 90th 18.3; 30 is
+  #                            #   the earlier calibration's 25, rescaled for
+  #                            #   the stopword fix, so it flags only the
+  #                            #   visibly slop-heavy chapters)
+  #   max_staccato_index: 6    # short sentence/paragraph events per 1000
+  #                            #   characters; dialogue is ignored (median 2.8,
+  #                            #   90th percentile 6.5 on the same chapters)
   #   pov: third               # first | third | second (omit: third person,
   #                            #   unless the seed names first person)
   #   min_pov_share: 0.60      # only flag a clear slip, not a stray pronoun
@@ -207,14 +272,21 @@ llm:
   # reports.
   # context_window: 32768
 
+  # A fixed sampling seed, sent with every request to servers that honour it
+  # (llama.cpp, vLLM; OpenAI treats it as best effort), so a run can be
+  # repeated. Only sent when set; agents.<name>.seed overrides it per agent.
+  # A server running several requests at once may still vary.
+  # seed: 1234
+
   # Reasoning models (Qwen3.x style). Both are sent as chat_template_kwargs,
   # and only when set. llama.cpp needs --jinja.
   #
-  # reasoning_effort: low | medium | xhigh. xhigh is the MAXIMUM the template
+  # reasoning_effort: low | medium | high | xhigh (medium is Qwen3.8-only;
+  # Qwen4 rejects it). xhigh is the MAXIMUM the template
   # accepts (there is no higher level) and also its default. This is the
   # effort for the writer, editor, architect and planner. Three stages need
   # less thinking, so unless you set them under `agents:` they use:
-  #   researcher low,  extractor low,  reviewer medium
+  #   researcher low,  extractor low,  reviewer low
   # Leave this commented out and NO thinking controls are sent to anyone
   # (the built-in per-agent defaults then do nothing too).
   # Measured on a 27B Qwen-style model (tools/*_eval.py, 2 runs each): low
@@ -226,7 +298,7 @@ llm:
 
 # ---------------------------------------------------------------- agents
 # Per-agent settings. Besides `model` and `temperature` (below) an agent can set
-# its own `reasoning_effort`, `enable_thinking`, `max_tokens` and `sampling`,
+# its own `reasoning_effort`, `enable_thinking`, `max_tokens`, `sampling` and `seed`,
 # overriding the llm.* value; an EMPTY `reasoning_effort:` sends no thinking control for that
 # agent. Example: `writer: {reasoning_effort: xhigh}` and
 # `reviewer: {reasoning_effort: xhigh}` for maximum thinking everywhere.
@@ -287,7 +359,7 @@ agents:
 
   reviewer:               # continuity review of each chapter
     # model: other-model
-    # reasoning_effort: medium # built-in default; low measured as good or better
+    # reasoning_effort: low  # built-in default (measured best; Qwen4 rejects medium)
     enabled: true         # false leaves only the deterministic lint
     # temperature: 0.7
     # enable_thinking: true  # keep thinking: measured on a 27B model, thinking

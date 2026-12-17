@@ -50,12 +50,15 @@ def _normalize(bible, seed_text):
                 "name": str(c["name"]).strip(),
                 "role": str(c.get("role", "")).strip(),
                 "description": str(c.get("description", "")).strip(),
+                # 1-2 sample lines so the writer can hear the character, not
+                # just read a list of traits (see render_bible)
+                "voice": str(c.get("voice", "")).strip(),
                 "aliases": [str(a).strip() for a in (c.get("aliases") or [])
                             if isinstance(a, str) and str(a).strip()],
             })
         elif isinstance(c, str) and c.strip():
             characters.append({"name": c.strip(), "role": "", "description": "",
-                               "aliases": []})
+                               "voice": "", "aliases": []})
 
     title = str(bible.get("title") or "").strip() or _fallback_title(seed_text)
     constraints = [str(c) for c in (bible.get("constraints") or []) if str(c).strip()]
@@ -111,7 +114,7 @@ Return ONLY valid JSON (no markdown fences, no commentary) with exactly these ke
   "genre": "e.g. fantasy mystery, techno-thriller",
   "tone": "narrative voice and style guidance",
   "premise": "2-3 sentence summary of the story",
-  "characters": [{{"name": "...", "role": "protagonist/antagonist/supporting", "description": "appearance, personality, motivation", "aliases": ["nicknames or short forms used for this person, if any"]}}],
+  "characters": [{{"name": "...", "role": "protagonist/antagonist/supporting", "description": "appearance, personality, motivation", "voice": "1-2 short lines that show HOW this character speaks (rhythm, word choice, temper); no story facts in them: no numbers, dates, places, names or plot events", "aliases": ["nicknames or short forms used for this person, if any"]}}],
   "world": "setting, rules of the world, important background",
   "constraints": ["facts that must stay consistent: names, dates, magic/tech rules, tone"],
   "notes": "any other author instructions from the seed: explicitness level, banned words, style rules"
@@ -151,11 +154,19 @@ Creative seed:
     # are authoritative; LLM-extracted characters are only extras.
     seed_chars = extract_seed_characters(seed_text)
     if seed_chars:
+        llm_chars = bible.get("characters", [])
         seed_names = {c["name"].lower() for c in seed_chars}
-        extras = [c for c in bible.get("characters", [])
+        extras = [c for c in llm_chars
                   if c["name"].lower() not in seed_names
                   and not any(same_character(c["name"], s["name"])
                               for s in seed_chars)]
+        # The seed's description wins, but the seed has no voice sample: take
+        # the one the model wrote for the same person rather than dropping it.
+        for char in seed_chars:
+            match = next((c for c in llm_chars
+                          if same_character(char["name"], c["name"])), None)
+            if match and not char.get("voice") and match.get("voice"):
+                char["voice"] = match["voice"]
         bible["characters"] = seed_chars + extras
         print(f"[ARCHITECT] {len(seed_chars)} characters taken verbatim "
               f"from the seed" + (f", {len(extras)} from the LLM" if extras else ""))

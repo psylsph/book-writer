@@ -9,6 +9,8 @@ the deterministic checks. Pure functions - unit-testable without a model.
 
 import re
 
+from shared.story_calendar import merge_calendar, render_calendar
+
 EVENT_TYPES = ("first_meeting", "relationship_change", "death", "injury",
                "departure", "secret_revealed")
 
@@ -260,7 +262,8 @@ def merge_states(chronology, upto=None):
     alive = sorted(seen_names - set(dead))
     return {"alive": alive, "dead": dead, "met_pairs": met,
             "relationships": relationships, "timeline": timeline,
-            "secrets": secrets, "injuries": injuries}
+            "secrets": secrets, "injuries": injuries,
+            "calendar": merge_calendar(chronology, upto)}
 
 
 def _first_sentence(text, limit=220):
@@ -327,4 +330,7 @@ def render_story_facts(cumulative):
         inj = "; ".join(f"Ch{i['chapter']}: {' & '.join(i['who'])} - "
                         f"{i['detail']}" for i in cumulative["injuries"])
         lines.append(f"Injuries (must still affect the character): {inj}")
+    calendar = render_calendar(cumulative.get("calendar") or [])
+    if calendar:
+        lines.append(calendar)
     return "\n".join(lines) if lines else "(first chapter - no history yet)"

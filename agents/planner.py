@@ -11,8 +11,9 @@ import json
 import re
 
 from shared import prompts
+from shared import titles
 from shared.story import STORY, set_story
-from shared.llm_utils import extract_json, strip_code_fences
+from shared.llm_utils import extract_json, extract_json_list, strip_code_fences
 from shared.llm_client import AbortRun, generate_with_wait, \
     get_config
 from shared.output import save_interim
@@ -105,6 +106,12 @@ def _loose_outline_span(lines):
     return lines[first:end]
 
 
+def _unheaded(line):
+    """The line without its markdown heading marks ('### Chapter 1' ->
+    'Chapter 1')."""
+    return re.sub(r"^\s*#+\s*", "", line).strip()
+
+
 def _parse_outline_span(span):
     """Parse the lines of an outline section into chapter dicts.
 
@@ -116,12 +123,20 @@ def _parse_outline_span(span):
     - any other non-blank line is a wrapped continuation of the previous
       chapter's summary
     """
-    has_numbered = any(_parse_chapter_line(ln) for ln in span)
+    has_numbered = any(_parse_chapter_line(_unheaded(ln)) for ln in span)
     chapters, current_part = [], ""
     for line in span:
         stripped = line.strip()
         if _header_level(line) is not None:
-            current_part = re.sub(r"^#+\s*", "", stripped).strip()
+            # "### Chapter 1: Broken Panes" is a chapter written as a heading
+            # (its summary on the lines below), not a part label: read as a
+            # part, a seed's whole outline vanished and the planner wrote its own
+            parsed = _parse_chapter_line(_unheaded(line))
+            if parsed:
+                chapters.append({"number": parsed[0], "title": parsed[1],
+                                 "summary": parsed[2], "part": current_part})
+            else:
+                current_part = _unheaded(line)
             continue
         if not stripped:
             continue
@@ -151,9 +166,14 @@ def _sanitize_numbers(chapters):
     for ch in chapters:
         n = ch.get("number")
         n = n if isinstance(n, int) and n > prev else prev + 1
-        out.append({"number": n, "title": ch["title"],
-                    "summary": ch.get("summary", ""),
-                    "part": ch.get("part", "")})
+        entry = {"number": n, "title": ch["title"],
+                 "summary": ch.get("summary", ""),
+                 "part": ch.get("part", "")}
+        if str(ch.get("pov") or "").strip():
+            # whose point of view, when the planner names one (multi-POV
+            # books): the writer gives that character's voice sample
+            entry["pov"] = str(ch["pov"]).strip()
+        out.append(entry)
         prev = n
     return out
 
@@ -219,9 +239,9 @@ def _ask_for_outline(prompt):
     PLANNER_ATTEMPTS times. Raises ValueError when no reply held one."""
     for attempt in range(1, PLANNER_ATTEMPTS + 1):
         raw = generate_with_wait(prompt, system=prompts.PLANNER,
-                                 agent="planner")
+                                 agent="planner", json_mode=True)
         try:
-            chapters = extract_json(raw, expect="array")
+            chapters = extract_json_list(raw, "chapters")
         except ValueError:
             # still merged with the author's fixed chapters and held to the
             # requested count by the caller, like a JSON reply
@@ -237,6 +257,92 @@ def _ask_for_outline(prompt):
               f"outline ({len(raw or '')} characters)"
               + ("; asking again." if attempt < PLANNER_ATTEMPTS else "."))
     raise ValueError("planner returned an empty outline")
+
+
+def _critique_outline(bible, chapters, fixed_prefix=None):
+    """One reflection pass over the model's outline (book.plan_critique).
+
+    A plan can be structurally complete and still read like a model wrote it.
+    The planner has no way to see its own habits, so a second call names them
+    and revises only where they weaken the story. The author's fixed chapters
+    are context and are never in the returned list. Any failure keeps the
+    first outline: this pass improves a plan, it must not lose one.
+    """
+    if not chapters:
+        return chapters
+    fixed_block = ""
+    if fixed_prefix:
+        fixed_block = (
+            "These chapters are FIXED (the author's own outline) and must "
+            "not be changed:\n"
+            + json.dumps([{"title": c.get("title", ""),
+                           "summary": c.get("summary", "")}
+                          for c in fixed_prefix], indent=2) + "\n\n")
+    prompt = f"""Critique this chapter outline before the novel is written.
+
+TITLE: {bible.get('title', '')}
+GENRE: {bible.get('genre', '')}
+PREMISE: {bible.get('premise', '')}
+
+{fixed_block}THE PLAN SO FAR (the chapters you may revise):
+{prompts.fence(json.dumps(chapters, indent=2), 'plan')}
+
+Find the places where this plan has fallen into a language model's habits:
+- every thread tied with a bow, a safe or over-explained ending;
+- a twist or shock that exists to surprise but was never set up;
+- escalation for spectacle rather than for consequence;
+- characters acting to serve the plot instead of their own motives;
+- a middle that repeats the same beat, or summarises instead of dramatising;
+- avoiding the difficult scene the premise promises.
+
+Revise ONLY where one of these weakens the story. Keep the author's material,
+names, order and chapter count; do not add or remove chapters. If the plan is
+sound, return it unchanged.
+
+Return ONLY JSON (no fences, no commentary):
+{{"critique": "2-4 sentences: what you changed and why, or why nothing changed",
+  "chapters": [{{"title": "short evocative title",
+                "summary": "1-2 sentences: what happens and how the arc advances"}}]}}
+
+The chapters array must have exactly {len(chapters)} objects, in the same order."""
+    try:
+        raw = generate_with_wait(prompt, system=prompts.PLANNER_CRITIC,
+                                 agent="planner", json_mode=True)
+        data = extract_json(raw, expect="object")
+    except AbortRun:
+        raise
+    except Exception as e:
+        print(f"[PLANNER] Plan critique failed ({e}); keeping the first outline.")
+        return chapters
+    revised = data.get("chapters")
+    if not isinstance(revised, list) or len(revised) != len(chapters):
+        print("[PLANNER] Plan critique returned a different chapter count; "
+              "keeping the first outline.")
+        return chapters
+    out = []
+    for old, new in zip(chapters, revised):
+        if not isinstance(new, dict) or not str(new.get("title", "")).strip():
+            print("[PLANNER] Plan critique returned an unusable chapter; "
+                  "keeping the first outline.")
+            return chapters
+        out.append({
+            "title": str(new["title"]).strip(),
+            "summary": str(new.get("summary") or old.get("summary", "")).strip(),
+            "pov": old.get("pov", ""),
+        })
+    changed = sum(
+        1 for old, new in zip(chapters, out)
+        if (old.get("title"), old.get("summary"))
+        != (new["title"], new["summary"]))
+    critique = str(data.get("critique", "")).strip()
+    save_interim("plan_critique.md",
+                 "# Plan critique\n\n" + (critique or "(no comment)") + "\n\n"
+                 + "## Revised outline\n\n"
+                 + "\n".join(f"{i}. **{c['title']}** - {c['summary']}"
+                             for i, c in enumerate(out, 1)) + "\n")
+    print(f"[PLANNER] Plan critique revised {changed} of {len(out)} chapter(s)"
+          + (f": {critique}" if critique else "."))
+    return out
 
 
 def _plan_with_llm(bible, target, fixed_prefix=None):
@@ -279,8 +385,8 @@ CHARACTERS:
 WORLD:
 {bible.get('world', '')}
 
-{seed_block}{answers_block}{fixed_block}Return ONLY a JSON array of exactly {target} objects, one per chapter in story order:
-[{{"number": 1, "title": "short evocative title", "summary": "1-2 sentences: what happens and how the arc advances"}}]
+{seed_block}{answers_block}{fixed_block}Return ONLY a JSON object whose "chapters" list holds exactly {target} objects, one per chapter in story order:
+{{"chapters": [{{"number": 1, "title": "short evocative title", "summary": "1-2 sentences: what happens and how the arc advances", "pov": "the point-of-view character's name if the book has more than one narrator, else empty"}}]}}
 
 The chapters must form a complete dramatic arc (setup, rising action, climax, resolution).
 Give every chapter its own distinct story material from the brief; do not split one scene across chapters to fill the count, and do not repeat a beat.
@@ -295,9 +401,13 @@ No markdown fences, no commentary - JSON only."""
         normalized.append({
             "title": str(ch["title"]).strip(),
             "summary": str(ch.get("summary", "")).strip(),
+            "pov": str(ch.get("pov") or "").strip(),
         })
     if not normalized:
         raise ValueError("planner outline had no usable chapters")
+
+    if get_config()["book"].get("plan_critique", True):
+        normalized = _critique_outline(bible, normalized, fixed_prefix)
 
     if fixed_prefix:
         # the author's chapters win verbatim; the model only supplies the rest
@@ -360,6 +470,79 @@ Creative seed:
     print(f"[PLANNER] LLM suggests {clamped} chapters{note}: "
           f"{str(data.get('reason', '')).strip()}")
     return clamped
+
+
+def _ask_for_titles(bad):
+    """Replacement titles for the chapters in `bad`, or an empty dict.
+
+    One call for all of them. Any failure returns nothing and the caller falls
+    back to a plain number: a heading that reads oddly is better than a book
+    that will not start.
+    """
+    listing = "\n".join(
+        f"Chapter {ch['number']} - summary: {ch.get('summary', '')[:400]}"
+        for ch, _ in bad)
+    prompt = f"""The chapter headings below are unusable: each is empty, a
+placeholder, too long, a repeat, or a note to the writer rather than a title.
+Give every chapter a title of one to five words, the kind a reader would see
+printed above the chapter.
+
+{listing}
+
+Return ONLY a JSON object mapping the chapter number (as a string) to its
+title, for example {{"3": "Cold Water", "7": "The Long Night"}}.
+No markdown fences, no commentary."""
+    try:
+        raw = generate_with_wait(prompt, system=prompts.PLANNER,
+                                 agent="planner", json_mode=True)
+        data = extract_json(raw, expect="object")
+    except AbortRun:
+        raise
+    except Exception as e:
+        print(f"[PLANNER] Could not get replacement titles ({e}); "
+              f"falling back to plain headings.")
+        return {}
+    return {str(k): str(v) for k, v in (data or {}).items()
+            if isinstance(v, str)}
+
+
+def _repair_titles(chapters, keep=()):
+    """Make every chapter heading usable before a word is drafted.
+
+    A title is printed in the book, so a model's working note must not become
+    one. Unusable ones are asked for again once; if that fails the chapter gets
+    a plain "Chapter N". Returns the same list, edited in place.
+
+    `keep` holds (number, title) pairs from the seed's own outline: the
+    author's titles are verbatim, never checked or rewritten (they still
+    count as taken when a later chapter is checked for a duplicate).
+    """
+    seen, bad = set(), []
+    for ch in chapters:
+        if (ch.get("number"), ch.get("title")) in keep:
+            seen.add(titles.scrub(ch["title"]).casefold())
+            continue
+        ch["title"] = titles.scrub(ch.get("title", ""))
+        problem = titles.problems(ch["title"], seen)
+        if problem:
+            bad.append((ch, problem))
+        else:
+            seen.add(ch["title"].casefold())
+    if not bad:
+        return chapters
+    print("[PLANNER] Unusable chapter title(s): "
+          + "; ".join(f"{ch['number']} ({why})" for ch, why in bad))
+    replacements = _ask_for_titles(bad)
+    for ch, problem in bad:
+        proposed = titles.scrub(replacements.get(str(ch["number"]), ""))
+        if proposed and not titles.problems(proposed, seen):
+            ch["title"] = proposed
+        else:
+            ch["title"] = titles.plain(ch["number"])
+            print(f"[PLANNER] Chapter {ch['number']}: plain heading kept "
+                  f"({problem})")
+        seen.add(ch["title"].casefold())
+    return chapters
 
 
 def _outline_markdown(chapters):
@@ -439,6 +622,8 @@ def run_planner(num_chapters=None):
             print(f"[PLANNER] Error: {e}")
             return []
 
+    chapters = _repair_titles(chapters, keep={(c.get("number"), c.get("title"))
+                                              for c in seed_outline or ()})
     set_story("chapters", chapters)
     save_state("outline", chapters)
     save_interim("outline.md", _outline_markdown(chapters))

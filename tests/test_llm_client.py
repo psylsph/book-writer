@@ -719,3 +719,34 @@ def test_endpoint_variables_unset_change_nothing(tmp_path):
     path.write_text('web_search:\n  searxng_url: "http://localhost:8888"\n')
     assert llm_client.load_config(path)["web_search"]["searxng_url"] \
         == "http://localhost:8888"
+
+
+# ------------------------------------------------- reproducible runs (seed)
+
+def test_no_seed_is_sent_by_default(tmp_path, monkeypatch):
+    seen = _capture_sampling_payload(tmp_path, monkeypatch)
+    assert "seed" not in seen
+
+
+def test_llm_seed_is_sent_to_every_agent(tmp_path, monkeypatch):
+    _sampling_config(tmp_path, "  seed: 42\n")
+    calls = _post_recorder(monkeypatch, [("ok", "stop"), ("{}", "stop")])
+    generate("hi", agent="writer")
+    generate("hi", agent="reviewer", json_mode=True)
+    assert calls[0][1]["seed"] == 42 and calls[1][1]["seed"] == 42
+
+
+def test_agent_seed_overrides_the_global_one(tmp_path, monkeypatch):
+    _sampling_config(tmp_path, "  seed: 42\nagents:\n  writer:\n    seed: 7\n")
+    calls = _post_recorder(monkeypatch, [("ok", "stop")])
+    generate("hi", agent="writer")
+    assert calls[0][1]["seed"] == 7
+
+
+def test_a_non_numeric_seed_is_dropped_with_a_warning(tmp_path, monkeypatch,
+                                                      capsys):
+    _sampling_config(tmp_path, "  seed: lucky\n")
+    assert "'llm.seed' should be a number" in capsys.readouterr().out
+    calls = _post_recorder(monkeypatch, [("ok", "stop")])
+    generate("hi", agent="writer")
+    assert "seed" not in calls[0][1]

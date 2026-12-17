@@ -10,8 +10,8 @@ story state (chronology) used by every later continuity check.
 import re
 import time
 
-from shared import extraction_checks, prompts
-from shared.scene_checks import chapter_cast, seed_places
+from shared import extraction_checks, genre, prompts, setups, story_calendar
+from shared.scene_checks import chapter_cast, chapter_pov, seed_places
 from shared.consistency import book_pov, style_rules
 from shared.story import STORY, set_story
 from shared.llm_utils import clean_llm_text, extract_json
@@ -67,6 +67,18 @@ def _bad_draft(draft, min_words):
     return None
 
 
+def _head_words(text, count=PREVIOUS_ENDING_WORDS):
+    """The first `count` words, cut back to the last sentence end when one is
+    close, so the excerpt doesn't stop mid-sentence."""
+    words = text.split()
+    if len(words) <= count:
+        return text.strip()
+    head = " ".join(words[:count])
+    ends = list(re.finditer(r"[.!?\"\u201d](?=\s)", head[-300:]))
+    return head[:len(head) - 300 + ends[-1].end()] if ends and len(head) > 300 \
+        else head
+
+
 def _tail_words(text, count=PREVIOUS_ENDING_WORDS):
     """The last `count` words, starting at a paragraph or sentence break
     when one is close, so the excerpt doesn't begin mid-sentence."""
@@ -110,6 +122,12 @@ def _summarize_and_extract(number, title, draft, fallback=True):
         "first name, nickname or surname), use EXACTLY the first spelling "
         "given for them: " + listing + ". Anyone else: the name as written.\n"
         if canon else "")
+    # the set-ups earlier chapters planted and none has used yet: the
+    # extractor says which of them this chapter pays off (shared/setups.py)
+    waiting = setups.open_setups(STORY.get("chronology") or {}, upto=number)
+    payoff_field = f"\n{setups.PAYOFF_FIELD}" if waiting else ""
+    payoff_rule = (f"\n{setups.PAYOFF_RULE}\nOPEN SET-UPS:\n"
+                   + setups.render_payoff_list(waiting)) if waiting else ""
     prompt = f"""Analyse this chapter and return ONLY JSON (no fences):
 {{
   "summary": "3-4 factual sentences: key events, new characters or settings, how the chapter ends",
@@ -122,7 +140,10 @@ def _summarize_and_extract(number, title, draft, fallback=True):
     {{"type": "death", "who": ["X"], "detail": "how"}},
     {{"type": "injury", "who": ["X"], "detail": "what injury"}},
     {{"type": "secret_revealed", "who": ["X"], "detail": "what and to whom"}}
-  ]
+  ],
+{story_calendar.EXTRACT_FIELD}
+{story_calendar.CLOCK_FIELD}
+{setups.EXTRACT_FIELD.rstrip(",") if not waiting else setups.EXTRACT_FIELD}{payoff_field.rstrip(",")}
 }}
 Rules:
 - "present": only characters who are in a scene of this chapter, speaking or acting. NOT people who are merely mentioned, remembered, expected, or dead.
@@ -130,6 +151,9 @@ Rules:
 - relationship_change: a clear shift shown in this chapter (new intimacy, a break, a betrayal). Not ordinary conversation, teamwork or friendliness.
 - death: a character dies in this chapter or is reported dead in it. injury: someone is physically hurt.
 - secret_revealed: someone learns something that was deliberately kept from someone else; "who" is the person who learns it. Do NOT record something said aloud to a whole group, an announcement, a joke or a public gesture, and do NOT record a private thought or realisation that nobody was told: those are not secrets. If the detail names who told whom, "who" is the person told, not the speaker.
+{story_calendar.EXTRACT_RULE}
+{story_calendar.CLOCK_RULE}
+{setups.EXTRACT_RULE}{payoff_rule}
 - Only include events that actually happened in this chapter; use [] if none. When unsure, leave the event out: a missing event is better than an invented one.
 - Use character names exactly as written.
 {names_line}
@@ -146,6 +170,13 @@ Chapter {number}: {title}
                        or _truncate(draft))
             state = normalize_state(number, title, data, canon, aliases)
             state["summary"] = summary
+            state["calendar"] = story_calendar.normalize_calendar(
+                data.get("calendar"), draft)
+            state["clock"] = story_calendar.normalize_clock(
+                data.get("clock"), draft)
+            state["setups"] = setups.normalize_setups(data.get("setups"), draft)
+            state["payoffs"] = setups.normalize_payoffs(data.get("payoffs"),
+                                                        waiting)
             state = _check_state(number, draft, state, canon, aliases)
             return summary, state
         except AbortRun:
@@ -401,109 +432,85 @@ def refresh_state(number):
     return True
 
 
-def run_writer(only=None):
-    """
-    Write drafts for every chapter, in order, feeding each chapter the
-    established story facts, summaries, lore brief, and bible.
-
-    only: write just this chapter number (used by the review-as-you-go
-    loop in main.py); None writes every chapter that has no draft yet.
-    """
-    if only is None:
-        print("[WRITER] Starting writing phase...")
-    cfg = get_config()
-    words = int(cfg["book"]["words_per_chapter"])
-    tolerance = float(cfg["book"]["word_count_tolerance"])
-    min_words, max_words = int(words * tolerance), int(words * 1.2)
-
-    chapters = STORY.get("chapters", [])
-    research = STORY.get("research", {})
-    bible = STORY.get("bible") or {}
-    title = STORY.get("title", "")
-
-    if not chapters:
-        print("[WRITER] No chapters found in the story record. Skipping writing.")
-        return
-
-    window = int(cfg["book"]["summary_window"])
+def _writer_system(cfg, bible):
+    """The writer's system message."""
     # The bible rides in the system message: identical for every chapter, so
     # servers with prompt caching reuse it instead of re-reading it each time.
-    system = prompts.with_bible(prompts.WRITER, bible)
+    system = prompts.with_bible(
+        prompts.WRITER + genre.prompt_block("writer", cfg), bible)
     # book.style is linted on every chapter; say so up front (constant per
     # run, so it rides in the cached system message too)
     rules = style_rules(cfg["book"].get("style") or {})
     if rules:
         system += "\n\nSTYLE RULES (checked on every chapter)\n" + "\n".join(
             f"- {r}" for r in rules)
+    return system
 
-    drafts, summaries, chronology = (STORY.get("drafts", {}),
-                                    STORY.get("summaries", {}),
-                                    STORY.get("chronology", {}))
 
-    def persist():
-        _save_state(chapters, drafts, summaries, chronology)
+def _chapter_prompt(chapter, chapters, *, title, bible, research, drafts,
+                    summaries, chronology, cfg, window, min_words, max_words):
+    """The first-draft prompt for one chapter: story facts and recap up to it,
+    its lore brief and outline entry, the previous chapter's ending, and the
+    rules the editor will check. Shared by run_writer and redraft_chapter, so
+    a re-draft is asked exactly what the first draft was."""
+    n, ch_title = chapter["number"], chapter["title"]
+    lore = research.get(n, "") or "(no lore brief available)"
+    story_so_far = (render_story_so_far(summaries, before=n,
+                                        window=window)
+                    or "(This is the first chapter.)")
+    story_facts = render_story_facts(merge_states(chronology, upto=n))
+    # the book's last chapters hear which planted details are still unused
+    waiting = setups.render_open(setups.open_setups(chronology, upto=n), n,
+                                 max((c["number"] for c in chapters), default=n))
+    if waiting:
+        story_facts += "\n" + waiting
 
-    for chapter in chapters:
-        n, ch_title = chapter["number"], chapter["title"]
-        if only is not None and n != only:
-            continue
-        if drafts.get(n):
-            if chronology.get(n):
-                print(f"[WRITER] Chapter {n}: already drafted; skipping.")
-            else:
-                # draft survived but its state didn't (crash, corrupt
-                # snapshot): rebuild the state, never redraft the chapter
-                print(f"[WRITER] Chapter {n}: draft found without story "
-                      "state; rebuilding the state from the draft.")
-                summaries[n], chronology[n] = _summarize_and_extract(
-                    n, ch_title, drafts[n])
-                persist()
-            continue
+    earlier = [k for k in drafts if k < n]
+    prev_block = ""
+    if earlier:
+        prev = max(earlier)
+        prev_text = _final_body(prev) or drafts[prev]  # edited if any
+        prev_block = (
+            "\nPREVIOUS CHAPTER ENDING (for voice and a smooth "
+            "transition; do not repeat or paraphrase it):\n"
+            + _tail_words(prev_text) + "\n")
 
-        print(f"[WRITER] Writing chapter {n}/{len(chapters)}: {ch_title}")
+    # the editor holds every chapter to this person (the seed's, or third
+    # person): say it before drafting, not after. A configured
+    # book.style.pov is already in the system message.
+    pov_line = ""
+    if not str((cfg["book"].get("style") or {}).get("pov") or "").strip():
+        pov, _ = book_pov(None, [STORY.get("seed", "")]
+                          + list(bible.get("constraints") or []))
+        if pov:
+            pov_line = (f"\n- Narrate in the {pov} person, as the rest of "
+                        "the book is (dialogue aside).")
 
-        lore = research.get(n, "") or "(no lore brief available)"
-        story_so_far = (render_story_so_far(summaries, before=n,
-                                            window=window)
-                        or "(This is the first chapter.)")
-        story_facts = render_story_facts(merge_states(chronology, upto=n))
+    # the editor checks both in code (shared/scene_checks.py): say them
+    # before drafting. A model put a couple at a dinner the outline gave
+    # to two others, and moved a Hampshire village to Somerset.
+    cast = chapter_cast(chapter.get("summary", ""),
+                        bible.get("characters") or [])
+    if cast:
+        pov_line += ("\n- In this chapter's scenes: " + ", ".join(cast)
+                     + ". Anyone else may be mentioned or remembered, but "
+                     "is not present.")
+    places = seed_places(STORY.get("seed", ""), bible.get("setting", ""))
+    if places:
+        pov_line += (f"\n- The book is set in {' / '.join(places)}; do "
+                     "not move it to another county.")
+    # a multi-POV book: the narrator's own voice sample, so each chapter
+    # sounds like the person telling it, not like the book's average
+    narrator = chapter_pov(chapter, bible.get("characters") or [])
+    if narrator:
+        pov_line += (f"\n- This chapter is told from {narrator['name']}'s "
+                     "point of view: the narration sees only what they see "
+                     "and thinks in their words.")
+        if narrator.get("voice"):
+            pov_line += (" Their voice (a sample of how they talk, not a "
+                         f"line to quote): {narrator['voice']}")
 
-        earlier = [k for k in drafts if k < n]
-        prev_block = ""
-        if earlier:
-            prev = max(earlier)
-            prev_text = _final_body(prev) or drafts[prev]  # edited if any
-            prev_block = (
-                "\nPREVIOUS CHAPTER ENDING (for voice and a smooth "
-                "transition; do not repeat or paraphrase it):\n"
-                + _tail_words(prev_text) + "\n")
-
-        # the editor holds every chapter to this person (the seed's, or third
-        # person): say it before drafting, not after. A configured
-        # book.style.pov is already in the system message.
-        pov_line = ""
-        if not str((cfg["book"].get("style") or {}).get("pov") or "").strip():
-            pov, _ = book_pov(None, [STORY.get("seed", "")]
-                              + list(bible.get("constraints") or []))
-            if pov:
-                pov_line = (f"\n- Narrate in the {pov} person, as the rest of "
-                            "the book is (dialogue aside).")
-
-        # the editor checks both in code (shared/scene_checks.py): say them
-        # before drafting. A model put a couple at a dinner the outline gave
-        # to two others, and moved a Hampshire village to Somerset.
-        cast = chapter_cast(chapter.get("summary", ""),
-                            bible.get("characters") or [])
-        if cast:
-            pov_line += ("\n- In this chapter's scenes: " + ", ".join(cast)
-                         + ". Anyone else may be mentioned or remembered, but "
-                         "is not present.")
-        places = seed_places(STORY.get("seed", ""), bible.get("setting", ""))
-        if places:
-            pov_line += (f"\n- The book is set in {' / '.join(places)}; do "
-                         "not move it to another county.")
-
-        prompt = f"""Write Chapter {n} of "{title}".
+    prompt = f"""Write Chapter {n} of "{title}".
 
 STORY FACTS (established continuity - do not contradict):
 {story_facts}
@@ -529,6 +536,117 @@ Requirements:
   with the story bible and the STORY FACTS above.
 - Do NOT include a chapter heading, the chapter title, or any meta commentary.
 - Begin directly with the narrative.{pov_line}"""
+    return prompt
+
+
+def redraft_chapter(number, problems):
+    """Write chapter `number` afresh, for the editor (book.redraft_on_rejection).
+
+    Called when revising made the chapter worse: patching that draft again
+    would most likely do the same. The model gets the first draft's prompt,
+    the problems to avoid, and the events the first draft established -- later
+    chapters (or their plan) build on them, so a fresh take must keep them.
+
+    `problems` is a list of plain sentences. Returns the new body, or None
+    when no usable chapter came back. Touches no state: the editor decides
+    whether the re-draft is better, and the first draft stays in drafts.
+    """
+    cfg = get_config()
+    words = int(cfg["book"]["words_per_chapter"])
+    min_words = int(words * float(cfg["book"]["word_count_tolerance"]))
+    chapters = STORY.get("chapters", [])
+    chapter = next((c for c in chapters if c["number"] == number), None)
+    if chapter is None:
+        return None
+    bible = STORY.get("bible") or {}
+    prompt = _chapter_prompt(
+        chapter, chapters, title=STORY.get("title", ""), bible=bible,
+        research=STORY.get("research", {}), drafts=STORY.get("drafts", {}),
+        summaries=STORY.get("summaries", {}),
+        chronology=STORY.get("chronology", {}), cfg=cfg,
+        window=int(cfg["book"]["summary_window"]), min_words=min_words,
+        max_words=int(words * 1.2))
+    kept = (STORY.get("summaries") or {}).get(number)
+    prompt += "\n\nTHIS IS A FRESH DRAFT. An earlier draft of this chapter had "
+    prompt += "these problems, and revising it only made them worse:\n"
+    prompt += "\n".join(f"- {p}" for p in problems) or "- (none recorded)"
+    if kept:
+        prompt += ("\n\nKeep these events, which the rest of the book builds "
+                   "on; tell them anew rather than copying any earlier wording:\n"
+                   + str(kept))
+    # drafting the whole book first (review_as_you_go off) means the next
+    # chapter already exists and opens where the first draft ended: a fresh
+    # take that ends elsewhere is a continuity break the reviewer can't see
+    following = ((STORY.get("final") or {}).get(number + 1)
+                 or (STORY.get("drafts") or {}).get(number + 1))
+    if following:
+        prompt += ("\n\nNEXT CHAPTER OPENING (already written; end this "
+                   "chapter so it leads straight into it):\n"
+                   + _head_words(following))
+    print(f"[WRITER] Re-drafting chapter {number} from its outline...")
+    return _draft_chapter(number, prompt, _writer_system(cfg, bible), min_words)
+
+
+def run_writer(only=None, upto=None):
+    """
+    Write drafts for every chapter, in order, feeding each chapter the
+    established story facts, summaries, lore brief, and bible.
+
+    only: write just this chapter number (used by the review-as-you-go
+    loop in main.py); None writes every chapter that has no draft yet.
+    upto: leave chapters after this number alone (--stop-after).
+    """
+    if only is None:
+        print("[WRITER] Starting writing phase...")
+    cfg = get_config()
+    words = int(cfg["book"]["words_per_chapter"])
+    tolerance = float(cfg["book"]["word_count_tolerance"])
+    min_words, max_words = int(words * tolerance), int(words * 1.2)
+
+    chapters = STORY.get("chapters", [])
+    research = STORY.get("research", {})
+    bible = STORY.get("bible") or {}
+    title = STORY.get("title", "")
+
+    if not chapters:
+        print("[WRITER] No chapters found in the story record. Skipping writing.")
+        return
+
+    window = int(cfg["book"]["summary_window"])
+    system = _writer_system(cfg, bible)
+
+    drafts, summaries, chronology = (STORY.get("drafts", {}),
+                                    STORY.get("summaries", {}),
+                                    STORY.get("chronology", {}))
+
+    def persist():
+        _save_state(chapters, drafts, summaries, chronology)
+
+    for chapter in chapters:
+        n, ch_title = chapter["number"], chapter["title"]
+        if only is not None and n != only:
+            continue
+        if upto is not None and n > upto:
+            continue
+        if drafts.get(n):
+            if chronology.get(n):
+                print(f"[WRITER] Chapter {n}: already drafted; skipping.")
+            else:
+                # draft survived but its state didn't (crash, corrupt
+                # snapshot): rebuild the state, never redraft the chapter
+                print(f"[WRITER] Chapter {n}: draft found without story "
+                      "state; rebuilding the state from the draft.")
+                summaries[n], chronology[n] = _summarize_and_extract(
+                    n, ch_title, drafts[n])
+                persist()
+            continue
+
+        print(f"[WRITER] Writing chapter {n}/{len(chapters)}: {ch_title}")
+
+        prompt = _chapter_prompt(
+            chapter, chapters, title=title, bible=bible, research=research,
+            drafts=drafts, summaries=summaries, chronology=chronology, cfg=cfg,
+            window=window, min_words=min_words, max_words=max_words)
 
         try:
             draft = _draft_chapter(n, prompt, system, min_words)

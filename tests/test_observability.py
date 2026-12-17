@@ -148,7 +148,8 @@ def test_stats_accumulate_per_agent_and_render(tmp_path):
     data = llm_client.stats_data([("writer", 20.0)])
     assert data["agents"]["writer"] == {
         "calls": 2, "prompt_tokens": 150, "completion_tokens": 500,
-        "seconds": 20.0, "unreported": 0}
+        "seconds": 20.0, "unreported": 0, "estimated_prompt_tokens": 0,
+        "estimated_completion_tokens": 0}
     assert data["total"]["calls"] == 3 and data["total"]["unreported"] == 1
     assert data["phases"] == [{"phase": "writer", "seconds": 20.0}]
     text = llm_client.stats_markdown([("writer", 90.0)])
@@ -156,6 +157,19 @@ def test_stats_accumulate_per_agent_and_render(tmp_path):
     assert "| reviewer | 1 | 0 | 0 | 0.1 | - |" in text
     assert "1 call(s) did not report token usage" in text
     assert "| writer | 1.5 |" in text                      # phase minutes
+
+
+def test_calls_without_usage_get_a_labelled_estimate(tmp_path):
+    _config(tmp_path)
+    llm_client._record("writer", 10.0, None, 3500, 7000)   # 3.5 chars/token
+    data = llm_client.stats_data()
+    writer = data["agents"]["writer"]
+    assert writer["prompt_tokens"] == 0 and writer["unreported"] == 1
+    assert writer["estimated_prompt_tokens"] == 1000
+    assert writer["estimated_completion_tokens"] == 2000
+    text = llm_client.stats_markdown()
+    assert "about 1,000 prompt and 2,000 output tokens" in text
+    assert "writer ~200.0" in text
 
 
 def test_reset_stats_clears_everything(tmp_path):

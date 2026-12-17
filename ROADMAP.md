@@ -21,22 +21,119 @@ documenting) when it ships.
 - [ ] **Token-aware prompt budget.** The recap is windowed by *chapter count*
   (`book.summary_window`). Now that the context guard calibrates characters per
   token, trim the recap, story facts and bible to a token budget instead.
-- [ ] **JSON mode for array replies.** `llm.json_mode` only covers calls that
-  return an object, because a JSON-object grammar can't produce an array. Wrap
-  the planner outline, claim list and verifier output in an object to cover them
-  too.
+- [x] **JSON mode for array replies.** Shipped: the planner outline, the
+  claim list and the verifier's verdicts are asked for wrapped in an object
+  (`{"chapters": [...]}` ...) and sent with `json_mode`; a bare array is still
+  read (`llm_utils.extract_json_list`).
 - [ ] **Adaptive chapter length.** One `words_per_chapter` for every chapter. Let
   the outline mark a chapter as short/long, or derive targets from its beats.
-- [ ] **Per-agent sampling.** Only `temperature` is configurable per agent. Add
-  `top_p`, `seed` and friends, each sent only when set (the same rule as
-  temperature).
-- [ ] **Reproducible runs.** A `seed` option, sent to servers that honour it, so
-  a run can be repeated.
+- [x] **Per-agent sampling.** Shipped: `agents.<name>.sampling` (top_p, top_k,
+  min_p, the penalties, DRY, XTC...) and `agents.<name>.seed`, each sent only
+  when set.
+- [x] **Reproducible runs.** Shipped: `llm.seed` (and per agent), sent to
+  servers that honour it. A server batching several requests may still vary.
+- [x] **Refresh what a rework makes stale.** Shipped
+  (`shared/stale_facts.py`, run by `--rework`): a number attached to a noun
+  that the rework changed ("two hundred and forty people" -> "six") is
+  looked for in the bible's voice samples and the other chapters' lore
+  briefs and text. A voice sample, and the brief of a chapter not yet
+  written, lose the stale sentence; the rest (written chapters, the bible's
+  own text, the seed) is reported in `stale_after_rework_chapter_NN.md`.
+  On run 20261216-130323-cc83's reworks it found exactly the population
+  change and the voice sample and chapter that kept it. Open: only numbers
+  are compared, so a changed name, place or relationship is not followed.
+- [x] **Time within one chapter.** Shipped: the extractor lists the times
+  of day a chapter's present action reaches (`clock`, with a day number and
+  quote) and a clock that runs back half an hour to six hours on the same
+  day is a `clock` finding; one subject given two values in a chapter is a
+  `calendar` finding. Open: "dead for hours" against wet blood is not a
+  time of day, and is still the reviewer's.
+- [x] **Planted details that never pay off.** Shipped (`shared/setups.py`):
+  the extractor records each chapter's set-ups and which open ones it pays
+  off (by number); the last third of the book is told what is still
+  waiting and `lint_report.md` lists what never paid off. Open: measure how
+  often the extractor's "set-up" is one a reader would agree with.
+- [x] **Check chapters against the brief, one fact at a time.** Shipped
+  (`agents/canon_check.py`, review check `canon`): the brief's firm facts are
+  listed once with quotes that must be in it, and each chapter gets one
+  narrow, confirmed question per fact it touches. Prompted by run
+  20261216-151951-c31f, where chapter 1 contradicted the brief four ways
+  (the culprit's visit given to the narrator, the causeway hours, a
+  parent, a head count) and the chapter review saw none. Measured on run
+  20261216-180247-123c (25 facts, ~370 questions, 8 of 120 minutes): no
+  false alarms, but it missed chapter 1 calling "a woman on the mainland"
+  the trust's accountant (the culprit is its treasurer); the whole-book read
+  caught it. The fact was asked; the question excludes "a character ...
+  being wrong in what they say", which may be why. Each fact's fate is now
+  logged (`interim/canon_review_chapter_NN.md`). A 12-question cap ranked
+  by shared words let long facts crowd out short ones (chapter 1 of that
+  run was never asked the visit time or the causeway hours, the errors that
+  motivated the check): every fact a chapter touches is now asked, ranked
+  by the share of the fact's words, and a re-review reuses the answers for
+  facts whose sentences the revision left alone. Run 20261216-203504-61f7
+  then gave 249 answers, all "no", while chapter 1 had the body found the
+  morning after Rona's first night (the brief: her third). The question now
+  asks what the chapter shows first (count the nights, add up the people),
+  and the second look judges that reason, not the quote alone (a quote of
+  "In the morning..." contradicts nothing by itself). Replayed twice on
+  that run's chapters 1-3: the night caught both times, no false alarms,
+  2.5 minutes. The same run's chapters 4-8, with the new question (395
+  questions, ~2.5 minutes a chapter): 3 first-look "yes", all dropped by the
+  second look; one was real (the death put on "the night of the tenth",
+  which the whole-book read also found, with more cross-chapter slips).
+  Now opt-in (review_checks must name `canon`). Open: a looser second look
+  for reasons drawn from narration (would have kept that one; risks false
+  alarms, of which there have been none); once chapter 1 breaks the brief,
+  later chapters that follow chapter 1 disagree with the brief too, so a
+  finding belongs at the first chapter, not every one. Open: whether the dialogue exclusion hides real
+  contradictions; measure it on more books with a harness like
+  tools/knowledge_eval.py; facts the brief implies but does not state are
+  not listed.
+- [x] **Revisions as sentence edits.** Shipped (`book.revision_mode:
+  edits`, default): the reviser returns {find, replace} edits applied in
+  code where the text occurs exactly once; length findings and unplaceable
+  edits fall back to a rewrite. The same run rejected the first rewrite of
+  7 of 8 chapters; run 20261216-180247-123c kept 11 of 18 edit rounds (4 of
+  12 rewrites before), with one edit in the book not placeable. A rejected
+  round no longer triggers a re-draft when an earlier round had helped (6 of
+  7 re-drafts there were refused). Open: a polish pass in the same form; the
+  re-draft's new-name check refuses real places (Inverness, Clyde).
 - [ ] **Post-draft fact-check.** The researcher checks real-world claims *before*
   writing. The reviewer could also extract claims from the finished prose and run
   them through the same verify-with-quote machinery.
 - [ ] **Cross-run search cache.** Remember verified claims between runs and
   books so the same fact is not searched twice.
+- [x] **Genre profiles.** Shipped: `book.genre_profile` (children,
+  middle_grade, romance, erotica, mystery, thriller; data in
+  `shared/genre_profiles.json`, code in `shared/genre.py`). A profile sets the
+  seed review's scene span and the questions it asks unless the brief settles
+  them, appends genre conventions
+  to the writer, reviser and reviewer prompts, and defaults the chapter
+  bounds, words per chapter and a few style rules; config.yaml and the seed's
+  own notes win. Unset leaves every prompt unchanged (tested). Open: measure
+  each profile on a real book, and more genres (literary, fantasy, horror).
+- [x] **A story calendar.** Shipped (`shared/story_calendar.py`): the
+  extractor records each chapter's dates, clock times, ages and durations
+  with a quote that must be in the chapter; the first value per subject
+  stands, the writer sees the calendar, and a later contradiction is a
+  `calendar` lint finding decided in code. Prompted by run
+  20261216-095752-d05f (completion on the 31st / in October; 8:10 / 9:10;
+  forty years / "nine year"). Open: relative time ("three days later") is
+  not tracked, so a weekday that cannot follow the previous chapter's is
+  still missed; subjects are matched by shared words, so a reworded subject
+  can slip through.
+- [x] **Recurring gestures across a book.** Shipped
+  (`consistency.recurring_gestures`, under `book.repetition_lint`): from
+  chapter 3 on, a 4-word phrase with a person in it (names and pronouns
+  normalised) that two or more earlier chapters used goes to the reviser.
+  On the same run's final text it flagged "hand in his pocket", "she wiped
+  her hands" and "neither of them said anything"; requiring a person in the
+  phrase removed the place names ("at the west end") that were most of the
+  noise.
+- [x] **Atomic fact-check claims.** Shipped: the claim prompt asks for one
+  checkable fact per claim with an example, and a compound claim is cut back
+  to its first clause in code (`researcher.atomic_claim`). Not yet measured
+  on a real run: the verified share before was 0 of 3 for most chapters.
 
 ### Output
 - [ ] **PDF export** (pandoc). EPUB is done: `make_epub.py` (see the README).
@@ -47,11 +144,34 @@ documenting) when it ships.
   phone-first. No seed *editing* yet beyond the text box and the review's own
   questions, one book at a time, and no accounts (an optional shared
   token, `BOOKWRITER_TOKEN`, is the only access control).
-- [ ] **Character-voice conditioning** per point-of-view chapter.
+- [x] **Character-voice conditioning** per point-of-view chapter. Shipped: the
+  architect records a 1-2 line voice sample per character and the writer,
+  reviewer and knowledge check see it in the bible; a chapter whose narrator
+  is known (the planner's `pov` for a multi-POV book, or "Nell's POV" / "(Nell
+  POV)" in the outline) gets that narrator's sample in its prompt
+  (`scene_checks.chapter_pov`). The samples are copied into the prose, so a
+  `voice_echo` lint finding catches six copied words, and the architect is
+  told to keep facts out of them (run 20261216-130323-cc83: a sample's
+  stale population reached chapter 4 after the author's rework). Open: a
+  richer voice set per narrator than one sample (diction, sentence length),
+  checked after drafting; a rework cannot change the bible, so a fact in it
+  that the author overrides stays until the bible is edited.
+- [x] **Act on the whole-book report.** Shipped, opt-in:
+  `book.final_read_fixes: N` turns up to N single-chapter findings into
+  strict reworks (no truncation, no invented names, no garbled copy); the
+  plan and outcomes are saved with the report so a resume never repeats one.
+  Off by default until it is measured on more books: on the 8-chapter
+  mystery run (20261216-130323-cc83) both of 2 planned fixes were applied
+  and both were right (a test a character proposed and never tried; the
+  arithmetic of three tide times). Two later runs asked for 2 and got 1: the
+  second fix was for a chapter already chosen and was dropped; fixes for one
+  chapter are now merged into one rework. Open: re-read the book after the fixes,
+  and findings that span chapters (that run's report also found the tide
+  table kept in three different places).
 
 ### Engineering
-- [ ] **Explicit `--resume`.** Resume is automatic. A flag that *fails* when there
-  is nothing to resume would make intent visible in `--help` and in scripts.
+- [x] **Explicit `--resume`.** Shipped: fails when there is nothing to resume;
+  resuming without it is still automatic.
 - [ ] **Remove global state.** The config (`_config`), the web-search status and
   the run statistics are module-level globals, which is why tests must reset
   them. Pass a config object instead.
@@ -60,17 +180,19 @@ documenting) when it ships.
   the wiring but not the quality. A small set of golden seeds run against a real
   model, with the outputs diffed after a prompt change, would catch regressions
   the unit tests cannot.
-- [ ] **CI hardening.** The workflow runs and passes (ruff, then pytest on
-  Python 3.11-3.13). Still to add: a coverage floor (`--cov-fail-under`), and
-  a lockfile freshness check.
-- [ ] **Estimate tokens when the server hides usage.** The statistics report
-  "did not report token usage" and count nothing; a labelled estimate would still
-  give a useful tokens/s.
+- [x] **CI hardening.** Shipped: `uv lock --check`, then ruff, then pytest
+  with a coverage floor (`fail_under = 90` in `pyproject.toml`; 93% when it
+  was set) on Python 3.11-3.13.
+- [x] **Estimate tokens when the server hides usage.** Shipped: calls without
+  usage are kept out of the table and estimated from the text length
+  (characters per token calibrated on calls that reported it), with an
+  estimated tokens/s per agent, all labelled as estimates.
 
 ## Measurements
 
 Everything below was measured with the tools in `tools/` (`extractor_eval.py`,
-`verdict_eval.py`, `reviewer_eval.py`) on one machine: a Ryzen 5 7600, a
+`verdict_eval.py`, `reviewer_eval.py`, `knowledge_eval.py`, `style_eval.py`) on
+one machine: a Ryzen 5 7600, a
 Radeon RX 7700 XT (12 GB), a 35B mixture-of-experts model with thinking on as
 the main model, and small models run through `tools/run-small-model.sh`. The
 chapters and claims are invented. Samples are small (one to four runs per
@@ -247,6 +369,40 @@ chapters and did not clearly improve the answers, so the production setting
 stays off for this model; re-run `tools/knowledge_eval.py` whenever the
 `knowledge` agent's model changes.
 
+### Prose style metrics (slop, staccato), 57 finished chapters
+
+Measured with `shared/consistency.py` on the 57 chapters this repo has written
+locally (a mix of runs and models), to pick advisory thresholds:
+
+| metric | median | p90 | max | suggested threshold |
+|---|---|---|---|---|
+| slop index (per 1000 words)* | 11.7 | 38.7 | 54.4 | `max_slop_index: 30` |
+| staccato index (per 1000 chars) | 2.8 | 6.5 | 15.9 | `max_staccato_index: 6` |
+
+Those thresholds flag about 10 and 8 of 57 chapters respectively: the visibly
+slop-heavy and fragment-heavy ones, not ordinary prose. They are advisory
+(severity 1), opt-in, and `tools/style_eval.py` reports both numbers with a
+bootstrap interval, so a different model can be measured before its threshold
+is set. The slop lists are EQ-bench's (MIT, see CREDITS.md).
+
+\* Measured before the n-grams were matched with stopwords removed, as the
+lists are built; that fix scores about 1.26x higher (median per-chapter ratio
+on 34 later chapters: slop median 7.6, p90 18.3, max 22.3), so the threshold
+was rescaled from 25 to 30. The original 57 chapters are no longer on disk to
+re-measure; do that on the next batch of runs.
+
+### The plan critique and the whole-book read (Qwen4-35B-A3B-Uncensored)
+
+One smoke run on the real 12-chapter book, thinking off: the plan critique took
+about 35 s and rewrote 2 of 12 chapter summaries (it named four weak points: two
+observation-sequence chapters with no forward momentum, a flashback that
+summarised a scene the reader never sees, and an ending that over-narrated its
+own silence). The whole-book read took about 5.5 min for ~20k words: three
+consecutive parts, then a combined report of ~15.8k characters. Its first
+finding was the repeated confrontation beat across the middle chapters - a
+cross-chapter problem no per-chapter review can see. Both run once per book (the
+report is saved in `state/`), not once per chapter.
+
 ### Operational findings
 
 - **Runaway replies are real.** A reviewer reply decoded past 9,800 tokens
@@ -255,6 +411,15 @@ stays off for this model; re-run `tools/knowledge_eval.py` whenever the
   and reviewer now have built-in output ceilings (6000 / 6000 / 2000 / 8000
   tokens) unless `max_tokens` is set; the writer, editor, architect and planner
   are deliberately not capped.
+- **Rejected revisions were hard to diagnose.** On the mystery run, chapters
+  1-4 each had their first revision rejected as "worse" and the notes gave
+  only the problem score, while the re-review overwrote
+  `review_chapter_NN.md` with a review of text the book did not keep. Each
+  round's re-review is now `rereview_rK_chapter_NN.md`, the chapter review
+  is rewritten only when a revision is accepted, and a rejection notes what
+  the revision added. Re-drafts were mostly refused for invented names
+  (Balphadric, Kilmichael, Duncan... rightly) and once for "Gran"
+  (wrongly; family address words are now not names).
 - On the GPU, LFM2.5-2.6B reviewed a chapter in about 31 s; on a busy CPU it
   took 4 to 6 minutes.
 

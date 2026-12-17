@@ -35,8 +35,9 @@ def mcp(tmp_path, monkeypatch):
     module._jobs.clear()
     spawned = []
 
-    def fake_spawn(job, options=None):
+    def fake_spawn(job, options=None, rework=None):
         spawned.append((job, options or job.options or {}))
+        job.rework = rework
         job.started = 1.0
 
     monkeypatch.setattr(module, "_spawn", fake_spawn)
@@ -150,11 +151,47 @@ def test_a_question_is_read_and_answered(mcp, monkeypatch):
     assert pending["id"] == asked["id"] and pending["live"] is True
 
     stale = call("answer_question", id=run_id, question_id="old", answer="x")
-    assert "already been answered" in stale.error
+    assert "no such pending question" in stale.error
+    assert asked["id"] in stale.error
     done = call("answer_question", id=run_id, question_id=asked["id"],
                 answer="Her sister")
     assert done.data["answered"] is True
     assert webanswer.read_answer(job.control / "ask", asked["id"]) == "Her sister"
+
+
+def test_a_retry_after_the_answer_was_read_is_not_an_error(mcp, monkeypatch):
+    """Re-sending an answer the child already consumed succeeded; only a
+    different answer to the same id is a conflict."""
+    run_id = call("start_book", seed=SEED).data["id"]
+    job = mcp.module._job(run_id)
+    job.pid = 4242
+    monkeypatch.setattr(mcp.module, "_running", lambda pid, run_id: True)
+    asked = webanswer.write_question(job.control / "ask", "Who wrote it?")
+    call("answer_question", id=run_id, question_id=asked["id"], answer="Her sister")
+
+    # the child consumes it: the file is gone, the record remains
+    assert webanswer.read_answer(job.control / "ask", asked["id"]) == "Her sister"
+    assert not (job.control / "ask" / "answer.json").exists()
+
+    again = call("answer_question", id=run_id, question_id=asked["id"],
+                 answer="Her sister")
+    assert again.data.get("duplicate") is True
+    other = call("answer_question", id=run_id, question_id=asked["id"],
+                 answer="Her brother")
+    assert "different answer" in other.error
+
+
+def test_get_question_says_when_an_answer_is_already_waiting(mcp, monkeypatch):
+    """While the child has not yet read answer.json, a second send is a
+    duplicate: the question reports answered: true."""
+    run_id = call("start_book", seed=SEED).data["id"]
+    job = mcp.module._job(run_id)
+    job.pid = 4242
+    monkeypatch.setattr(mcp.module, "_running", lambda pid, run_id: True)
+    asked = webanswer.write_question(job.control / "ask", "Who wrote it?")
+    assert call("get_question", id=run_id).data["pending"]["answered"] is False
+    call("answer_question", id=run_id, question_id=asked["id"], answer="Her sister")
+    assert call("get_question", id=run_id).data["pending"]["answered"] is True
 
 
 def test_a_form_question_takes_a_list_of_answers(mcp, monkeypatch):
@@ -247,3 +284,102 @@ def test_mcp_over_http_needs_the_token_when_one_is_set(mcp, monkeypatch):
     assert client.post("/mcp", json=ping).status_code == 401
     ok = client.post("/mcp", json=ping, headers={"X-Bookwriter-Token": "s3cret"})
     assert ok.status_code == 200 and ok.json()["result"] == {}
+
+
+def test_stop_after_reaches_the_command_and_status_says_paused(mcp, monkeypatch):
+    run_id = call("start_book", seed=SEED, stop_after=2).data["id"]
+    job, options = mcp.spawned[0]
+    assert options["stop_after"] == 2
+    command = mcp.module._command(job, options)
+    assert command[command.index("--stop-after") + 1] == "2"
+
+    # the child exits with main.PAUSED: the run is paused, not finished
+    import main
+    assert mcp.module.PAUSED_EXIT == main.PAUSED
+    job.exit_code = main.PAUSED
+    status = call("book_status", id=run_id).data
+    assert status["state"] == "paused" and status["stop_after"] == 2
+
+    # resuming sets the next stop; resuming without one writes to the end
+    call("resume_book", id=run_id, stop_after=3)
+    assert mcp.spawned[-1][0].options["stop_after"] == 3
+    job.exit_code = main.PAUSED
+    call("resume_book", id=run_id)
+    options = mcp.spawned[-1][0].options
+    assert options["stop_after"] is None
+    assert "--stop-after" not in mcp.module._command(job, options)
+
+
+def test_stop_after_must_be_a_positive_chapter(mcp):
+    assert call("start_book", seed=SEED, stop_after=0).error
+    assert mcp.spawned == []
+
+
+def test_rework_chapter_starts_a_rework_job(mcp):
+    run = call("start_book", seed="# A Book\n").data["id"]
+    job = mcp.module._job(run)
+    job.pid = None
+    (job.directory / "state").mkdir()
+    reply = call("rework_chapter", id=run, chapter=3,
+                 instruction="rework scene 2 so it rains", text="My version.")
+    assert reply.error is None, reply.error
+    assert reply.data["result_file"] == "interim/rework_chapter_03.md"
+    assert job.rework["chapter"] == 3
+    request = json.loads((job.control / "rework.json").read_text())
+    assert request["text"] == "My version." and request["apply"] is True
+
+
+def test_rework_chapter_explains_a_missing_instruction_or_chapter(mcp):
+    run = call("start_book", seed="# A Book\n").data["id"]
+    assert "instruction" in call("rework_chapter", id=run, chapter=1).error
+    assert call("rework_chapter", id=run, instruction="x").error
+
+
+def test_the_seed_template_parses_cleanly_and_comes_with_questions():
+    reply = call("get_seed_template")
+    assert reply.error is None
+    template = reply.data["template"]
+    assert template.startswith("# ")
+    sections = {q["section"] for q in reply.data["interview"]}
+    assert {"Characters", "Outline", "Constraints", "Length"} <= sections
+    # the template is itself a seed the writer reads without loss
+    checked = call("check_seed", seed=template).data
+    assert checked["ok"] and checked["problems"] == []
+    assert checked["characters"] and checked["outline"] and checked["constraints"]
+    assert checked["words_per_chapter"] == [2000]
+
+
+def test_check_seed_reports_material_the_writer_would_not_read():
+    seed = ("No title here\n\n## Characters\n\n- Nell: 36, a gardener.\n"
+            "- **Gabriel** - the owner.\n\n## Outline\n\nFirst Nell arrives, "
+            "then the storm comes.\n")
+    checked = call("check_seed", seed=seed).data
+    assert not checked["ok"]
+    assert checked["characters"] == ["Gabriel"]
+    problems = " ".join(checked["problems"])
+    assert "Title" in problems
+    assert "1 character bullet(s) have no bold name" in problems
+    assert "no chapters were read" in problems
+    assert call("check_seed").error
+
+
+def test_check_seed_suggests_a_genre_profile():
+    reply = mcp_server.tool_check_seed({"seed": "# T\n\n## Tone & Style\n\n"
+                                                "Genre: a cosy mystery.\n"})
+    assert reply["genre_profile_suggestion"] == "mystery"
+    template = mcp_server.tool_get_seed_template({})
+    assert any("book.genre_profile" in rule for rule in template["rules"])
+
+
+@pytest.mark.parametrize("name, genre, chapters", [
+    ("test_glasshouse_romance.md", "romance", 8),
+    ("test_lighthouse_mystery.md", "mystery", 8),
+])
+def test_the_test_seeds_parse_cleanly(name, genre, chapters):
+    """The two end-to-end test seeds (two genres): everything is read."""
+    from pathlib import Path
+    seed = (Path(__file__).resolve().parent.parent / "seeds" / name).read_text()
+    reply = mcp_server.tool_check_seed({"seed": seed})
+    assert reply["ok"], reply["problems"]
+    assert len(reply["outline"]) == chapters
+    assert reply["genre_profile_suggestion"] == genre

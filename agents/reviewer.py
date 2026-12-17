@@ -1,6 +1,6 @@
 """
 Reviewer Agent
-Reviews each chapter draft on up to four axes (book.review_checks):
+Reviews each chapter draft on up to five axes (book.review_checks):
 
   continuity   against the accumulated story state (who is alive, who has met
                whom, relationship progression, timeline) plus the story bible
@@ -10,6 +10,8 @@ Reviews each chapter draft on up to four axes (book.review_checks):
                cannot check (point of view, tense, content and style rules)?
   knowledge    does anyone act on a secret nobody told them? (its own narrow
                call per recorded secret: agents/knowledge_check.py)
+  canon        does it contradict a firm fact of the author's brief? (one narrow
+               call per fact the chapter touches: agents/canon_check.py)
 
 Returns a structured verdict + issues; the editor agent feeds the findings
 into bounded revision rounds.
@@ -17,8 +19,8 @@ into bounded revision rounds.
 
 import re
 
-from agents import knowledge_check
-from shared import prompts
+from agents import canon_check, knowledge_check
+from shared import genre, prompts
 from shared.story import STORY
 from shared.llm_client import (AbortRun, generate_with_wait,
                                get_config)
@@ -28,9 +30,14 @@ from shared.output import chapter_filename, save_interim
 from shared.story_state import (merge_states, render_story_facts,
                                 render_story_so_far)
 
-# the three the broad review prompt covers, then the separate knowledge call
+# the three the broad review prompt covers, then the separate narrow calls
 PROMPT_CHECKS = ("continuity", "outline", "constraints")
-ALL_CHECKS = PROMPT_CHECKS + ("knowledge",)
+ALL_CHECKS = PROMPT_CHECKS + ("knowledge", "canon")
+# canon is opt-in: on run 20261216-203504-61f7 it asked 395 questions on
+# chapters 4-8 (about 2.5 minutes a chapter) and confirmed none, while the
+# whole-book read found the same muddled death night and more. A replay
+# caught chapter 1's "third night" twice, so it stays for those who want it.
+DEFAULT_CHECKS = tuple(c for c in ALL_CHECKS if c != "canon")
 # run_reviewer()'s verdict when the reply could not be read
 UNREVIEWED = "unreviewed"
 
@@ -72,14 +79,76 @@ def quotes_found(description, draft):
     return any(quote_in_text(q, draft) for q in quotes)
 
 
+def _chapter_quotes(issue, text):
+    """The quotes in an issue's description that are in `text`."""
+    return [q for q in (a or b for a, b in _QUOTED.findall(
+        str(issue.get("description", "")))) if quote_in_text(q, text)]
+
+
+def _overlap(quotes, others):
+    """Two issues quote the same passage (one quote contains the other)."""
+    norm = [" ".join(q.lower().split()) for q in others]
+    return any(a in b or b in a for q in quotes
+               for a in [" ".join(q.lower().split())] for b in norm)
+
+
+def compare_reviews(old_issues, new_issues, before, after):
+    """Line up two reviews of a chapter revised from `before` to `after`.
+
+    A re-review is a fresh sample: it finds some problems the first review
+    missed, so counting findings could not tell "fixed both, found two more"
+    from "fixed nothing" (a run stopped such chapters as "no progress", and
+    rejected others as "worse", leaving the newly found problems unfixed).
+    The quotes tell them apart, in code. Returns (unresolved, introduced,
+    noticed):
+
+    - unresolved: old issues still standing. One that quotes the chapter is
+      resolved when its quoted text is gone from `after`; one with no quote
+      (an outline gap) stands while the re-review reports an unquoted issue
+      of the same type, and that new issue is the same one, not counted twice
+    - noticed: new issues quoting only text `before` already had that no
+      old issue quoted: problems the revision did not cause. An old issue
+      re-reported (it shares a quote with one) is neither: it is counted
+      once, as unresolved
+    - introduced: every other new issue
+    """
+    unresolved = []
+    unquoted_new = [i for i in new_issues if not _chapter_quotes(i, after)]
+    paired = []
+    for issue in old_issues:
+        quoted = _chapter_quotes(issue, before)
+        if quoted:
+            if any(quote_in_text(q, after) for q in quoted):
+                unresolved.append(issue)
+            continue
+        twin = next((i for i in unquoted_new if i.get("type") == issue.get("type")
+                     and not any(i is p for p in paired)), None)
+        if twin is not None:
+            paired.append(twin)
+            unresolved.append(issue)
+    old_quotes = [_chapter_quotes(i, before) for i in old_issues]
+    introduced, noticed = [], []
+    for issue in new_issues:
+        if any(issue is p for p in paired):
+            continue
+        quoted = _chapter_quotes(issue, after)
+        if quoted and all(quote_in_text(q, before) for q in quoted):
+            if not any(_overlap(quoted, earlier) for earlier in old_quotes):
+                noticed.append(issue)
+        else:
+            introduced.append(issue)
+    return unresolved, introduced, noticed
+
+
 def enabled_checks():
-    """book.review_checks as an ordered tuple of known names (default all)."""
+    """book.review_checks as an ordered tuple of known names (default
+    DEFAULT_CHECKS: every check but the opt-in canon)."""
     wanted = get_config()["book"]["review_checks"]
     if isinstance(wanted, str):
         wanted = [wanted]
     names = [str(w).strip().lower() for w in wanted or ()]
     chosen = tuple(c for c in ALL_CHECKS if c in names)
-    return chosen or ALL_CHECKS
+    return chosen or DEFAULT_CHECKS
 
 
 def _build_prompt(number, title, draft, checks, bible):
@@ -140,7 +209,12 @@ def _build_prompt(number, title, draft, checks, bible):
     return "\n\n".join(parts)
 
 
-def review_chapter(number, title, draft):
+def _reviewer_role():
+    """The reviewer's role prompt, with the genre profile's checks."""
+    return prompts.REVIEWER + genre.prompt_block("reviewer")
+
+
+def review_chapter(number, title, draft, save_review=True, prefix="review"):
     """Review one chapter draft (see the module docstring for the checks).
 
     Returns (verdict, issues) where verdict is "pass" or "revise" and issues
@@ -148,6 +222,10 @@ def review_chapter(number, title, draft):
     answer cannot be read (and EndpointUnavailable when the server is down);
     run_reviewer() turns the former into UNREVIEWED so a bad reply never blocks a
     run, but an evaluation needs to tell the two apart.
+
+    save_review=False leaves the run's own review_chapter_NN.md alone; --recheck
+    writes its own files so a re-review cannot overwrite what the run recorded.
+    `prefix` names the file it writes (review_chapter_NN.md by default).
     """
     bible = STORY.get("bible") or {}
     checks = enabled_checks()
@@ -157,7 +235,7 @@ def review_chapter(number, title, draft):
                 if check not in checks for t in types}
 
     raw = generate_with_wait(
-        prompt, system=prompts.with_bible(prompts.REVIEWER, bible),
+        prompt, system=prompts.with_bible(_reviewer_role(), bible),
         agent="reviewer", json_mode=True)
     data = extract_json(raw, expect="object")
     issues = []
@@ -186,10 +264,29 @@ def review_chapter(number, title, draft):
         issues += knowledge_check.check_chapter(
             number, draft, merge_states(STORY.get("chronology") or {},
                                         upto=number), bible)
+    if "canon" in checks:
+        # one narrow question per fact of the author's brief the chapter
+        # touches (agents/canon_check.py)
+        issues += canon_check.check_chapter(number, draft,
+                                            canon_check.canon_facts(),
+                                            prefix=prefix)
     verdict = "revise" if issues else "pass"
     scope = ", ".join(checks)
+    if save_review:
+        _write_review(number, title, issues, scope, prefix)
+    return verdict, issues
+
+
+def write_review(number, title, issues, prefix="review"):
+    """Record `issues` as chapter `number`'s review: the editor calls this when
+    it adopts a re-draft reviewed under another name."""
+    _write_review(number, title, issues, ", ".join(enabled_checks()), prefix)
+
+
+def _write_review(number, title, issues, scope, prefix):
+    """Write one chapter's review file (shared by the run and --recheck)."""
     if not issues:
-        save_interim(chapter_filename("review", number),
+        save_interim(chapter_filename(prefix, number),
                      f"# Review - Chapter {number}: {title}\n\n"
                      f"**Verdict: PASS** - no issues found "
                      f"(checked: {scope}).\n")
@@ -198,27 +295,151 @@ def review_chapter(number, title, draft):
             f"- **[{i['type']}]** {i['description']}"
             + (f"\n  Fix: {i['fix']}" if i["fix"] else "")
             for i in issues)
-        save_interim(chapter_filename("review", number),
+        save_interim(chapter_filename(prefix, number),
                      f"# Review - Chapter {number}: {title}\n\n"
                      f"**Verdict: REVISE** ({len(issues)} issues; "
                      f"checked: {scope})\n\n{body}\n")
-    return verdict, issues
 
 
-def run_reviewer(number, title, draft):
+def recheck_book():
+    """Re-run the enabled checks over the saved chapters; report only.
+
+    The --recheck entry point: nothing is re-drafted, revised or saved over
+    the run's own state. The per-chapter reviews go to recheck_chapter_NN.md
+    (so review_chapter_NN.md still shows what the run decided at the time) and
+    a summary to recheck_report.md. Returns an exit code.
+    """
+    final = STORY.get("final") or {}
+    chapters = STORY.get("chapters") or []
+    if not chapters or not final:
+        print("[RECHECK] The saved run has no finished chapters to check.")
+        return 1
+    checks = ", ".join(enabled_checks())
+    lines = ["# Recheck report", "",
+             f"Re-ran the enabled checks ({checks}) on the saved chapters. "
+             "Nothing was rewritten.", ""]
+    findings = 0
+    checked = 0
+    for chapter in chapters:
+        n, title = chapter["number"], chapter["title"]
+        body = final.get(n)
+        if not body:
+            lines.append(f"- Chapter {n}: not edited; skipped")
+            continue
+        print(f"[RECHECK] Chapter {n}/{len(chapters)}: {title}")
+        try:
+            verdict, issues = review_chapter(n, title, body, save_review=False)
+        except AbortRun:
+            raise
+        except Exception as e:
+            print(f"[RECHECK] Chapter {n}: the reply could not be read ({e})")
+            lines.append(f"## Chapter {n}: {title} - NOT READ")
+            lines.append(f"- The reviewer's reply could not be read ({e}).")
+            lines.append("")
+            continue
+        checked += 1
+        findings += len(issues)
+        _write_review(n, title, issues, checks, "recheck")
+        lines.append(f"## Chapter {n}: {title} - {verdict.upper()}")
+        if issues:
+            lines += [f"- **[{i['type']}]** {i['description']}"
+                      + (f" (fix: {i['fix']})" if i["fix"] else "")
+                      for i in issues]
+        else:
+            lines.append("- No findings.")
+        lines.append("")
+    lines.insert(3, f"Chapters checked: {checked}  Findings: {findings}")
+    save_interim("recheck_report.md", "\n".join(lines) + "\n")
+    print(f"[RECHECK] Done: {checked} chapter(s) checked, {findings} "
+          "finding(s). Report: interim/recheck_report.md")
+    return 0
+
+
+def run_reviewer(number, title, draft, prefix="review"):
     """review_chapter(), but a reply that cannot be read never blocks the
     pipeline: it returns (UNREVIEWED, []) so the caller can carry on AND say
     that the chapter was not checked. A server outage still aborts (don't
-    silently mark chapters reviewed while it is down)."""
+    silently mark chapters reviewed while it is down). `prefix` names the
+    review file, so a candidate text can be reviewed without overwriting the
+    review of the text the run kept."""
     try:
-        return review_chapter(number, title, draft)
+        return review_chapter(number, title, draft, prefix=prefix)
     except AbortRun:
         raise
     except Exception as e:
         print(f"[REVIEWER] Could not read the review of chapter {number} "
               f"({e}); the chapter is NOT reviewed.")
-        save_interim(chapter_filename("review", number),
+        save_interim(chapter_filename(prefix, number),
                      f"# Review - Chapter {number}: {title}\n\n"
                      f"**Verdict: NOT REVIEWED** - the reviewer's reply could "
                      f"not be read ({e}).\n")
         return UNREVIEWED, []
+
+
+# Issue types worth checking against the plan: a reviewer flagged the outline's
+# own events as timeline errors and constraint breaches, and revising them away
+# made every chapter of a run worse (problem score 8 -> 13).
+PLAN_CHECKED_TYPES = ("timeline", "constraint")
+
+
+def outline_required(number, issues):
+    """Split `issues` into (kept, dropped): dropped are the timeline and
+    constraint findings that object to something this chapter's outline
+    entry itself calls for. The plan was settled before drafting; a chapter
+    that follows it is not wrong, and "fixing" it fights the outline.
+
+    One JSON call for all of them. An unreadable reply drops nothing (the
+    findings stand, as before); AbortRun propagates.
+    """
+    candidates = [(i, issue) for i, issue in enumerate(issues)
+                  if issue.get("type") in PLAN_CHECKED_TYPES]
+    if not candidates:
+        return list(issues), []
+    chapter = next((c for c in STORY.get("chapters") or []
+                    if c.get("number") == number), {})
+    bible = STORY.get("bible") or {}
+    constraints = "\n".join(f"- {c}" for c in bible.get("constraints") or []) \
+        or "(none)"
+    listed = "\n".join(f"{k}. [{issue['type']}] {issue['description']}"
+                       for k, (_, issue) in enumerate(candidates, 1))
+    prompt = f"""A reviewer raised these findings against Chapter {number}.
+
+CHAPTER {number} OUTLINE ENTRY (the plan the chapter was written to):
+{chapter.get('title', '')}: {chapter.get('summary', '(none)')}
+
+AUTHOR CONSTRAINTS:
+{constraints}
+
+FINDINGS:
+{listed}
+
+For each finding: does the OUTLINE ENTRY itself call for the very thing the
+finding objects to (the same event, timing or arrangement)? Answer true only
+when the outline plainly requires it; a finding about how the chapter carried
+the plan out, or about something the outline does not mention, is false.
+
+Reply with JSON: {{"findings": [{{"n": 1, "outline_requires": true, "why": "..."}}]}}"""
+    try:
+        raw = generate_with_wait(prompt, system=prompts.with_bible(
+            _reviewer_role(), bible), agent="reviewer", json_mode=True)
+        data = extract_json(raw, expect="object")
+    except AbortRun:
+        raise
+    except Exception as e:
+        print(f"[REVIEWER] Chapter {number}: could not check findings against "
+              f"the outline ({e}); keeping them.")
+        return list(issues), []
+    planned = set()
+    for item in data.get("findings") or []:
+        if not isinstance(item, dict) or item.get("outline_requires") is not True:
+            continue
+        k = item.get("n")
+        if isinstance(k, int) and not isinstance(k, bool) \
+                and 1 <= k <= len(candidates):
+            planned.add(candidates[k - 1][0])
+    kept = [issue for i, issue in enumerate(issues) if i not in planned]
+    dropped = [issue for i, issue in enumerate(issues) if i in planned]
+    for issue in dropped:
+        print(f"[REVIEWER] Chapter {number}: dropped a {issue['type']} finding "
+              f"the outline itself calls for: \"{issue['description'][:100]}\"")
+    return kept, dropped

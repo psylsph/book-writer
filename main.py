@@ -22,6 +22,8 @@ from agents.seed_review import run_seed_review
 from agents.researcher import run_researcher
 from agents.writer import refresh_state, run_writer
 from agents.editor import finalize_book, run_editor, save_book
+from agents.reviewer import recheck_book
+from agents.rework import load_request as load_rework_request, rework_chapter
 from shared import envfile, llm_client, runlog, web_search, webanswer
 from shared.llm_utils import strip_chapter_length
 from shared.story import get_story, reset_story, set_story
@@ -70,11 +72,15 @@ def resolve_seed_text(args):
     return EXAMPLE_SEED.read_text(encoding="utf-8")
 
 
-def _norm_seed(text):
+def _norm_seeds(text):
     """Seed text normalised for comparison (line endings, outer blanks, and
-    chapter lengths, which the run strips from the seed it keeps)."""
+    chapter lengths, which the run strips from the seed it keeps), in both of
+    the forms strip_chapter_length has produced: a run saved before it kept
+    the chapter count ("Eight chapters of about 2,000 words each." -> "" then,
+    "Eight chapters." now) must still resume."""
     text = (text or "").replace("\r\n", "\n")
-    return strip_chapter_length(text)[0].strip()
+    return {strip_chapter_length(text, keep_count=keep)[0].strip()
+            for keep in (True, False)}
 
 
 def check_resume(args, state, num_chapters):
@@ -94,14 +100,14 @@ def check_resume(args, state, num_chapters):
                  "start over.")
     bible_seed = (state["bible"] or {}).get("seed", "")
     master = record.get("current") or bible_seed
-    accepted = {_norm_seed(t) for t in (record.get("original"), master,
-                                        bible_seed) if t}
+    accepted = set().union(*(_norm_seeds(t) for t in (
+        record.get("original"), master, bible_seed) if t))
     expanded = bool(record.get("current"))
     explicit = bool(args.demo or args.seed or args.prompt)
     given = None
     if explicit or not master:
         given = resolve_seed_text(args)
-        if accepted and _norm_seed(given) not in accepted:
+        if accepted and not _norm_seeds(given) & accepted:
             sys.exit(
                 "Error: the saved run is for a DIFFERENT seed. "
                 "Resuming would reuse its chapters for this seed. Rerun with "
@@ -170,6 +176,8 @@ def _hydrate_resume(state):
         set_story("unrefreshed", set(state["unrefreshed"]))
     if state.get("chapter_notes"):
         set_story("chapter_notes", dict(state["chapter_notes"]))
+    if state.get("final_read"):
+        set_story("final_read", dict(state["final_read"]))
 
 
 @contextlib.contextmanager
@@ -205,7 +213,7 @@ def review_as_you_go():
     return wanted
 
 
-def run_interleaved():
+def run_interleaved(upto=None):
     """Write, review and polish ONE chapter at a time.
 
     Each chapter is drafted, put through lint/review/revise/polish, and its
@@ -218,10 +226,14 @@ def run_interleaved():
     cleared only once its state has been re-extracted, so a crash between
     the edit and the refresh is caught on resume instead of leaving every
     later chapter built on the draft's facts.
+
+    upto: stop after this chapter (--stop-after): the next one is not begun.
     """
     chapters = get_story("chapters")
     for chapter in chapters:
         n = chapter["number"]
+        if upto is not None and n > upto:
+            break
         print(f"\n[PIPELINE] Chapter {n}/{len(chapters)}: {chapter['title']}")
         run_writer(only=n)
         if not (get_story("drafts") or {}).get(n):
@@ -277,6 +289,7 @@ class Run:
     resuming: bool = False
     plan_only: bool = False
     interleave: bool = False          # book.review_as_you_go (and editor on)
+    stop_after: int | None = None     # --stop-after: pause after this chapter
     clarifications: list = field(default_factory=list)
     original_seed: str | None = None  # the author's seed, when seed_text is
                                       # the seed review's expansion of it
@@ -307,7 +320,7 @@ def _seed_review(run):
                            clarifications=run.clarifications)
     run.seed_text = plan["seed"]          # the master seed from here on
     if plan["stop"]:
-        if _norm_seed(plan["seed"]) != _norm_seed(original):
+        if not _norm_seeds(plan["seed"]) & _norm_seeds(original):
             print("\n[PIPELINE] Stopped at the seed review. The expanded seed "
                   "is saved as the master seed (output/seed.md). Rerun the "
                   "same command to continue reviewing it, or add "
@@ -343,15 +356,15 @@ def _researcher(run):
 
 
 def _write_and_review(run):
-    run_interleaved()
+    run_interleaved(upto=run.stop_after)
 
 
 def _writer(run):
-    run_writer()
+    run_writer(upto=run.stop_after)
 
 
 def _editor(run):
-    run_editor()
+    run_editor(upto=run.stop_after)
 
 
 def _save_drafts(run):
@@ -406,11 +419,35 @@ def _run_stages(run, phases):
     return None
 
 
-def _summary(started):
+# Exit code of a run that stopped where --stop-after asked: not a failure,
+# "come back later" (EX_TEMPFAIL), so the web layer can say "paused".
+PAUSED = 75
+
+
+def _paused(run, incomplete):
+    """True when every unfinished chapter lies past --stop-after: the run did
+    all it was asked to. A chapter at or before it that failed is a failure."""
+    return bool(run.stop_after and incomplete
+                and all(n > run.stop_after for n in incomplete))
+
+
+def _summary(started, run=None):
     """Print the end-of-run summary. Returns the exit code (1 when chapters
-    are unfinished)."""
+    are unfinished, PAUSED when they are only the ones --stop-after left)."""
     story = get_story()
     incomplete = _incomplete_chapters(story, agent_enabled("editor"))
+    if run is not None and _paused(run, incomplete):
+        print("\n" + "=" * 60)
+        print(f"PAUSED after chapter {run.stop_after} (--stop-after)")
+        print("=" * 60)
+        print(f"Title: {story['title']}")
+        print(f"Drafted: {len(story['drafts'])} | Edited: {len(story['final'])}"
+              f" of {len(story['chapters'])} chapters")
+        print(f"Total time: {(time.time() - started) / 60:.1f} minutes")
+        print("Read the chapters so far, then rerun the same command to go on "
+              "(add --stop-after N to pause again at chapter N).")
+        print("=" * 60)
+        return PAUSED
     print("\n" + "=" * 60)
     print("PIPELINE COMPLETE!" if not incomplete else "PIPELINE INCOMPLETE")
     print("=" * 60)
@@ -434,7 +471,7 @@ def _summary(started):
 
 
 def run_pipeline(seed_text, num_chapters=None, resuming=False, state=None,
-                 plan_only=False):
+                 plan_only=False, stop_after=None):
     """
     Execute the complete book writing pipeline (see STAGES).
 
@@ -453,7 +490,8 @@ def run_pipeline(seed_text, num_chapters=None, resuming=False, state=None,
     llm_client.reset_stats()
     phases = []
     reset_story()
-    run = Run(seed_text, num_chapters, resuming, plan_only)
+    run = Run(seed_text, num_chapters, resuming, plan_only,
+              stop_after=stop_after)
     if resuming:
         state = state or load_state()
         _hydrate_resume(state)
@@ -482,7 +520,7 @@ def run_pipeline(seed_text, num_chapters=None, resuming=False, state=None,
     try:
         run.interleave = review_as_you_go()
         code = _run_stages(run, phases)
-        return code if code is not None else _summary(started)
+        return code if code is not None else _summary(started, run)
     except KeyboardInterrupt:
         print("\n[PIPELINE] Interrupted by user. Rerun the same command to "
               "resume.")
@@ -540,9 +578,40 @@ def main():
                              "accept every suggestion and keep reviewing "
                              "until nothing is asked (auto), or skip the "
                              "check (off)")
-    parser.add_argument("--no-resume", action="store_true",
+    parser.add_argument("--stop-after", metavar="N", type=positive_int,
+                        default=None,
+                        help="pause once chapters 1..N are finished (drafted "
+                             "and edited), with everything saved; rerun to go "
+                             "on. Exits with code 75")
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument("--resume", action="store_true",
+                        help="continue the saved run in output/state/, and "
+                             "fail if there is none (a run resumes "
+                             "automatically; this makes it explicit)")
+    resume.add_argument("--no-resume", action="store_true",
                         help="ignore any saved run and restart "
                              "from the seed prompt")
+    parser.add_argument("--recheck", action="store_true",
+                        help="re-run the review checks on the finished "
+                             "chapters of the saved run, write "
+                             "interim/recheck_report.md, and exit; nothing is "
+                             "rewritten or resumed")
+    parser.add_argument("--rework", metavar="N", type=positive_int,
+                        default=None,
+                        help="rework chapter N of the saved run as "
+                             "--instruction asks (\"rewrite scene 2 so ...\"), "
+                             "then exit. The previous version is kept in "
+                             "interim/")
+    parser.add_argument("--instruction", metavar="TEXT", default=None,
+                        help="what --rework should change")
+    parser.add_argument("--rework-request", metavar="FILE", default=None,
+                        help="--rework's request as JSON: {instruction, text "
+                             "(optional: the version to rework), apply} "
+                             "(used by the web GUI and the MCP server)")
+    parser.add_argument("--preview", action="store_true",
+                        help="with --rework: save the result to "
+                             "interim/rework_chapter_NN.md only; the run's "
+                             "chapter is unchanged")
     parser.add_argument("--mcp", action="store_true",
                         help="run as an MCP server on stdio for an agent "
                              "(Hermes, Claude, ...) instead of writing a book; "
@@ -582,7 +651,55 @@ def main():
         runlog.stop_log()
 
 
+def _rework(args, cfg):
+    """--rework N: one chapter of the saved run, as the author asks."""
+    if not has_resume():
+        sys.exit("Error: --rework needs a saved run in "
+                 f"{cfg['output']['directory']}/state/.")
+    if args.rework_request:
+        try:
+            request = load_rework_request(args.rework_request)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Error: could not read {args.rework_request}: {e}")
+    elif (args.instruction or "").strip():
+        request = {"instruction": args.instruction.strip(), "text": None,
+                   "apply": True}
+    else:
+        sys.exit("Error: --rework needs --instruction (what to change).")
+    if args.preview:
+        request["apply"] = False
+    reset_story()
+    _hydrate_resume(load_state())
+    try:
+        preflight()
+    except (ConnectionError, RuntimeError) as e:
+        sys.exit(f"Error: {e}")
+    sys.exit(rework_chapter(args.rework, request["instruction"],
+                            text=request["text"], apply=request["apply"]))
+
+
 def _run(args, cfg, num_chapters):
+    if args.rework:
+        _rework(args, cfg)
+    if args.recheck:
+        if not has_resume():
+            sys.exit("Error: --recheck needs a saved run in "
+                     f"{cfg['output']['directory']}/state/. Start (or resume) "
+                     "a book first.")
+        reset_story()
+        _hydrate_resume(load_state())
+        try:
+            preflight()
+        except (ConnectionError, RuntimeError) as e:
+            sys.exit(f"Error: {e}")
+        print("[RECHECK] Rechecking the saved run; no chapter will be "
+              "rewritten.")
+        sys.exit(recheck_book())
+
+    if getattr(args, "resume", False) and not has_resume():
+        sys.exit("Error: --resume: there is no saved run in "
+                 f"{cfg['output']['directory']}/state/ to continue. Drop "
+                 "--resume to start a new book.")
     resuming = not args.no_resume and has_resume()
     state = load_state() if resuming else None
     seed_text = (check_resume(args, state, num_chapters) if resuming
@@ -602,7 +719,8 @@ def _run(args, cfg, num_chapters):
 
     exit_code = run_pipeline(seed_text, num_chapters=num_chapters,
                              resuming=resuming, state=state,
-                             plan_only=args.plan_only)
+                             plan_only=args.plan_only,
+                             stop_after=args.stop_after)
     if exit_code == 0 and get_story("output_path"):
         out = get_story("output_path")
         print(f"\n\u2713 Book written! Check {out}")

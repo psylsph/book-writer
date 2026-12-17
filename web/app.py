@@ -54,9 +54,9 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import (FileResponse, JSONResponse, PlainTextResponse,
                                StreamingResponse)
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from shared import book_html, epub, webanswer
+from shared import book_html, epub, genre, webanswer
 from web import mcp_server
 from shared.config_schema import DEFAULTS as CONFIG_DEFAULTS
 # pure helpers, no pipeline state: the URL and key exactly as the CLI reads them
@@ -85,11 +85,15 @@ JOB_DIR = "job"
 ASK = "ask"             # inside JOB_DIR: question.json / answer.json
 JOB_FILE = "job.json"   # inside JOB_DIR
 EXIT_FILE = "exit.json" # inside JOB_DIR
+# the book's exit status from before a rework (inside JOB_DIR); present while
+# the latest child is a rework
+BEFORE_REWORK_FILE = "before_rework.json"
 # The seed as the author typed it, beside the book. job/ is not downloadable
 # and seed.md is replaced by the seed review's expansion, so without this copy
 # the page had no way to get the original back.
 ORIGINAL_SEED = "seed_original.md"
 LOG_TAIL = 30           # log lines shown above a pending question
+PAUSED_EXIT = 75        # main.PAUSED: the run stopped at its --stop-after chapter
 
 
 # --------------------------------------------------------------- the runs
@@ -102,6 +106,9 @@ class Job:
     pid: int | None = None
     options: dict = field(default_factory=dict)
     exit_code: int | None = None
+    # the last rework's exit code, when the last child was a rework: the run's
+    # own state (exit_code) is then the book's state from before it
+    rework_exit: int | None = None
     started: float = 0.0
     finished: float | None = None
     lines: list[str] = field(default_factory=list)
@@ -262,12 +269,7 @@ def _load_job(directory):
     pid = meta.get("pid")
     if _running(pid, job.id):
         job.pid = int(pid)
-    exit_record = _read_json(job.control / EXIT_FILE) or {}
-    if exit_record:
-        code = exit_record.get("exit_code")
-        job.exit_code = int(code) if isinstance(code, (int, float)) else None
-        finished = exit_record.get("finished")
-        job.finished = float(finished) if isinstance(finished, (int, float)) else None
+    _refresh_exit(job)                  # exit.json, and a rework's before_rework.json
     raw = b""
     try:
         raw = (job.control / "run.log").read_bytes()
@@ -407,7 +409,10 @@ def _files(directory):
     for path in ([interim / "seed_review.md"]
                  + sorted(interim.glob("seed_round_*.md"))
                  + sorted(interim.glob("lore_chapter_*.md"))
-                 + sorted(interim.glob("search_chapter_*.md"))):
+                 + sorted(interim.glob("search_chapter_*.md"))
+                 # a rework's result and the version it replaced
+                 + sorted(interim.glob("rework_chapter_*.md"))
+                 + sorted(interim.glob("before_rework_chapter_*.md"))):
         if path.is_file():
             found.append({"path": f"interim/{path.name}",
                           "size": path.stat().st_size})
@@ -425,12 +430,22 @@ def _refresh_exit(job):
     job.exit_code = int(code) if isinstance(code, (int, float)) else None
     finished = record.get("finished")
     job.finished = float(finished) if isinstance(finished, (int, float)) else None
+    before = _read_json(job.control / BEFORE_REWORK_FILE)
+    if before is not None:
+        # a rework is not the book: a paused book stays paused after one
+        job.rework_exit = job.exit_code
+        prior = before.get("exit_code")
+        job.exit_code = int(prior) if isinstance(prior, (int, float)) else None
+        if job.exit_code is None:
+            job.finished = None
 
 
 def _state(job):
     _refresh_exit(job)          # an exit.json written since the last look
     if job.running:
         return "running"
+    if job.exit_code == PAUSED_EXIT:
+        return "paused"           # stopped where --stop-after asked
     if job.exit_code is not None:
         return "finished"
     if job.started:
@@ -450,6 +465,7 @@ def _status(job):
         "state": state,
         "running": state == "running",
         "exit_code": job.exit_code,
+        "last_rework_exit_code": job.rework_exit,
         "elapsed": round(end - job.started, 1) if job.started and end else None,
         "last_output": log.stat().st_mtime if log.exists() else None,
         "title": _title(directory),
@@ -461,6 +477,8 @@ def _status(job):
             "edited": sum(1 for c in chapters if c["edited"]),
         },
         "eta": _eta(chapters) if state == "running" else None,
+        # the chapter a run pauses (or paused) after; resume to go on
+        "stop_after": (job.options or {}).get("stop_after"),
         "files": _files(directory),
         "log_lines": job.snapshot()[1],
         # the page's overrides this book was started with ({} = config.yaml's)
@@ -541,8 +559,10 @@ def _api_key_for(job):
         return ""             # no base config: the child's own error says so
 
 
-def _command(job, options):
-    """The CLI invocation for a job (kept separate so tests can read it)."""
+def _command(job, options, rework=None):
+    """The CLI invocation for a job (kept separate so tests can read it).
+    rework: {"chapter", "request"} runs `--rework` on the saved book instead
+    of carrying it on; it is one-off, so it is never kept in job.options."""
     cmd = [sys.executable, "-u", "-m", "web.child",
            "--config", str(job.directory / "config.yaml"),
            "--seed", str(job.control / "seed.md")]
@@ -554,6 +574,11 @@ def _command(job, options):
         cmd += ["--seed-review", str(options["seed_review"])]
     if options.get("no_resume"):
         cmd += ["--no-resume"]
+    if options.get("stop_after"):
+        cmd += ["--stop-after", str(int(options["stop_after"]))]
+    if rework:
+        cmd += ["--rework", str(int(rework["chapter"])),
+                "--rework-request", str(rework["request"])]
     return cmd
 
 
@@ -584,7 +609,7 @@ def _clear_questions(job):
             pass
 
 
-def _spawn(job, options=None):
+def _spawn(job, options=None, rework=None):
     """Start the child for this job, detached from the server.
 
     stdout goes straight to run.log and the process gets its own session, so
@@ -593,6 +618,12 @@ def _spawn(job, options=None):
     """
     options = options if options is not None else (job.options or {})
     job.options = options
+    if not rework:                    # the book itself runs again
+        try:
+            (job.control / BEFORE_REWORK_FILE).unlink()
+        except OSError:
+            pass
+    job.rework_exit = None
     _clear_questions(job)
     try:
         (job.control / EXIT_FILE).unlink()        # a stale code would lie
@@ -603,7 +634,7 @@ def _spawn(job, options=None):
     env = _environment(job, _api_key_for(job))
     with open(log_path, "ab") as log:
         proc = subprocess.Popen(
-            _command(job, options), cwd=str(ROOT), env=env,
+            _command(job, options, rework), cwd=str(ROOT), env=env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True)
     job.pid, job.started = proc.pid, time.time()
@@ -686,6 +717,12 @@ class RunRequest(BaseModel):
     seed_review: str | None = None
     no_resume: bool = False
     resume: str | None = None      # an existing run id: continue that book
+    # a plan-only run that has been read and signed off: resume it into the
+    # chapters instead of stopping at the same outline again
+    write_book: bool = False
+    # pause once chapters 1..N are finished (--stop-after). Per start: a
+    # resume without it writes to the end
+    stop_after: int | None = Field(default=None, ge=1)
     # SETTINGS keys -> values, written into this run's config.yaml; a key left
     # out (or None / "") keeps the value from config.yaml
     settings: dict = {}
@@ -711,12 +748,17 @@ SETTINGS = (
      "edit each chapter before the next is drafted", None),
     ("book.seed_auto_rounds", "int", "Auto seed rounds",
      "expansion rounds in auto seed review", (0, 20)),
+    ("book.genre_profile", "choice", "Genre profile",
+     "the genre's conventions for the seed review, writer and reviewer; "
+     "none = general fiction", ("none",) + tuple(genre.names())),
+    ("book.final_read_fixes", "int", "Whole-book fixes",
+     "chapter reworks the whole-book report may make; 0 = report only", (0, 10)),
     ("book.style.pov", "choice", "Point of view",
      "narrative person every chapter is held to", ("third", "first")),
     ("book.style.spelling", "choice", "Spelling",
      "flag American spellings and words in a British book", ("off", "british")),
     ("llm.reasoning_effort", "choice", "Reasoning effort",
-     "thinking models only", ("none", "low", "medium", "xhigh")),
+     "thinking models only", ("none", "low", "high", "xhigh")),
     ("llm.max_tokens", "int", "Max tokens (all agents)",
      "per-request output cap", (256, 200000)),
     ("agents.writer.temperature", "float", "Writer temperature", "", (0.0, 2.0)),
@@ -726,7 +768,7 @@ SETTINGS = (
      "raise it if reviews are cut off", (256, 200000)),
     ("agents.reviewer.reasoning_effort", "choice", "Reviewer reasoning",
      "lower it if reviews run out of tokens thinking",
-     ("none", "low", "medium", "xhigh")),
+     ("none", "low", "high", "xhigh")),
     ("agents.researcher.enabled", "bool", "Researcher",
      "per-chapter lore brief", None),
     ("web_search.enabled", "bool", "Web fact-check", "SearXNG search", None),
@@ -749,7 +791,8 @@ def _setting_value(cfg, key):
     value = _dotted(cfg, key)
     if value is None and not key.startswith("agents."):
         value = _dotted(CONFIG_DEFAULTS, key)
-    if key.endswith("reasoning_effort") and value == "":
+    if (key.endswith("reasoning_effort") or key == "book.genre_profile") \
+            and value in ("", None):
         return "none"
     if key == "book.style.pov" and not value:
         return "third"                      # shared/consistency.DEFAULT_POV
@@ -805,7 +848,8 @@ def _clean_settings(raw):
         if kind in ("int", "float") and not limits[0] <= value <= limits[1]:
             raise HTTPException(400, f"{label} must be between {limits[0]} "
                                      f"and {limits[1]}")
-        if kind == "choice" and key.endswith("reasoning_effort") \
+        if kind == "choice" and (key.endswith("reasoning_effort")
+                                 or key == "book.genre_profile") \
                 and value == "none":
             value = ""                       # the config's "send nothing"
         if key == "book.style.spelling" and value == "off":
@@ -945,6 +989,10 @@ def _start(request: RunRequest):
             shutil.copyfile(job.control / "seed.md", original)
         if not job.options:
             job.options = request.model_dump()
+        job.options = {**job.options, "stop_after": request.stop_after}
+        if request.write_book:
+            # the outline has been read; a resume must not stop there again
+            job.options["plan_only"] = False
         _refresh_env_overrides(job.directory / "config.yaml")
         _spawn(job)          # resumes from state/ with the run's own settings
         return {"id": job.id}
@@ -995,6 +1043,47 @@ def api_delete(run_id: str):
         with _jobs_lock:
             _jobs.pop(job.id, None)
     return {"id": job.id, "deleted": True, "moved_to": str(target)}
+
+
+class ReworkRequest(BaseModel):
+    chapter: int = Field(ge=1)
+    instruction: str
+    # the version to rework; default: the chapter as the run has it
+    text: str | None = None
+    # false: only save the result to interim/rework_chapter_NN.md
+    apply: bool = True
+
+
+REWORK_FILE = "rework.json"
+
+
+@app.post("/api/runs/{run_id}/rework")
+def api_rework(run_id: str, request: ReworkRequest):
+    """Rework one chapter of a saved book as asked (`main.py --rework`), in
+    the background like any run: poll its status and log."""
+    with _start_lock:
+        return _start_rework(run_id, request)
+
+
+def _start_rework(run_id, request):
+    if not request.instruction.strip():
+        raise HTTPException(400, "an instruction is required: what to change")
+    if _live_jobs():
+        raise HTTPException(409, "a book is already being written; wait for it "
+                                 "to finish or stop it first")
+    job = _job(run_id)
+    if not (job.directory / "state").is_dir():
+        raise HTTPException(409, "that run has nothing written to rework yet")
+    _state(job)                              # load the book's exit status
+    _write_json(job.control / BEFORE_REWORK_FILE,
+                {"exit_code": job.exit_code, "finished": job.finished})
+    path = job.control / REWORK_FILE
+    _write_json(path, {"instruction": request.instruction.strip(),
+                       "text": request.text, "apply": request.apply})
+    _spawn(job, job.options or {},
+           rework={"chapter": request.chapter, "request": str(path)})
+    return {"id": job.id, "chapter": request.chapter,
+            "result_file": f"interim/rework_chapter_{request.chapter:02d}.md"}
 
 
 @app.post("/api/runs/{run_id}/stop")
@@ -1057,7 +1146,7 @@ async def api_events(run_id: str, since: int = 0):
                 yield f"data: {json.dumps(line)}\n\n"
             index = total
             state = _state(job)
-            if state in ("finished", "interrupted") and drained:
+            if state in ("finished", "interrupted", "paused") and drained:
                 yield f"event: done\ndata: {state}\n\n"
                 return
             quiet = 0 if lines else quiet + 1
@@ -1076,25 +1165,31 @@ def api_question(run_id: str):
     question = webanswer.read_question(job.control / ASK)
     if not question:
         return {"pending": None}
+    # An answer can be sitting in the file waiting for the child to read it: the
+    # page (and an agent polling this) must not send a second one.
+    pending = webanswer.read_answer_pending(job.control / ASK, question.get("id"))
     lines, _ = job.snapshot()
     # A question file outlives the child that asked it. It is only answerable
     # while that child runs, so say which it is: the page offers to resume.
-    return {"pending": {**question, "live": job.running},
+    return {"pending": {**question, "live": job.running, "answered": pending},
             "context": lines[-LOG_TAIL:]}
 
 
 @app.post("/api/runs/{run_id}/answer")
 def api_answer(run_id: str, request: AnswerRequest):
+    """Answer the pending question.
+
+    Three outcomes, told apart so a caller can act on them: written (the
+    normal case), a retry of an answer already consumed (idempotent, 200), and
+    a question id that belongs to nothing (404 with the current id, so an
+    agent can correct itself in one round trip instead of giving up).
+    """
     job = _job(run_id)
     if not job.running:
         raise HTTPException(409, "that run is not running; resume it first")
-    question = webanswer.read_question(job.control / ASK)
-    if not question:
-        raise HTTPException(409, "there is no pending question")
-    if question.get("id") != request.id:
-        raise HTTPException(409, "that question has already been answered")
-    webanswer.write_answer(job.control / ASK, request.id, request.answer)
-    return {"id": request.id, "answered": True}
+    status, payload = webanswer.answer(job.control / ASK, request.id,
+                                       request.answer)
+    return JSONResponse(status_code=status, content=payload)
 
 
 @app.get("/api/runs/{run_id}/file")

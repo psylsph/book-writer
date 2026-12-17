@@ -82,6 +82,44 @@ def chapter_cast(summary, characters):
     return named or None
 
 
+# "Gabriel's POV", "(POV: Nell)", "from Nell's point of view", "told by Nell"
+_POV_RES = (
+    re.compile(r"\b([A-Z][\w'-]+(?: [A-Z][\w'-]+)?)[\u2019']s\s+(?:POV|"
+               r"point of view|perspective)\b"),
+    re.compile(r"\bPOV\s*[:\-\u2013]\s*([A-Z][\w'-]+(?: [A-Z][\w'-]+)?)"),
+    re.compile(r"\b([A-Z][\w'-]+)\s+POV\b"),            # "(Stuart POV, heat 2)"
+    re.compile(r"\b(?:told by|narrated by|through)\s+([A-Z][\w'-]+"
+               r"(?: [A-Z][\w'-]+)?)[\u2019']s eyes\b"),
+    re.compile(r"\b(?:told|narrated) by\s+([A-Z][\w'-]+(?: [A-Z][\w'-]+)?)"),
+)
+
+
+def chapter_pov(chapter, characters):
+    """The bible character whose point of view a chapter is told from, or
+    None: the outline's own "pov" field, else a POV its title or summary
+    names ("Gabriel's POV", "POV: Nell", "(Stuart POV, heat 2)"). Only a
+    character in the bible counts, matched by any part of their name or an
+    alias."""
+    said = [str(chapter.get("pov") or "").strip()]
+    summary = (str(chapter.get("title") or "") + " "
+               + str(chapter.get("summary") or ""))
+    for pattern in _POV_RES:
+        said += [m.group(1) for m in pattern.finditer(summary)]
+    for name in (s for s in said if s):
+        words = set(re.findall(r"[A-Za-z][A-Za-z'-]+", name))
+        matches = [c for c in characters or [] if c.get("name") and (
+            name == c["name"] or name in (c.get("aliases") or [])
+            or words & set(_name_parts(c)))]
+        # "Ashford's POV" with two Ashfords: the first name decides, else
+        # nobody (a wrong voice is worse than none)
+        firsts = [c for c in matches if (_name_parts(c) or [""])[0] in words]
+        if len(matches) == 1:
+            return matches[0]
+        if len(firsts) == 1:
+            return firsts[0]
+    return None
+
+
 def _present_re(part):
     n = re.escape(part)
     return re.compile(

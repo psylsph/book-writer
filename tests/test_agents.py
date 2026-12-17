@@ -173,7 +173,7 @@ def test_editor_fixes_a_lint_finding(tmp_path, monkeypatch):
 
 
 def test_editor_rejects_a_revision_that_adds_findings(tmp_path, monkeypatch):
-    _config(tmp_path)
+    _config(tmp_path, "  redraft_on_rejection: false\n")   # see test_redraft.py
     draft = _words(120) + " foo"                  # 1 finding
     _editor_context(draft)
     worse = _words(120) + " foo bar"              # 2 findings
@@ -527,3 +527,22 @@ def test_a_rejected_revision_says_why_and_what_happened_next(capsys):
     assert "Kept the unpolished version as the final chapter" in capsys.readouterr().out
     assert notes == ["polish rejected (it shortened the chapter from 900 to "
                      "400 words); kept the unpolished version"]
+
+
+def test_a_pov_chapter_gets_its_narrators_voice(tmp_path, stub_writer):
+    """Multi-POV books: the chapter's narrator and their own voice sample."""
+    _config(tmp_path)
+    set_story("chapters", [
+        {"number": 1, "title": "One", "summary": "Nell's POV. The survey.",
+         "part": ""},
+        {"number": 2, "title": "Two", "summary": "The estate.", "part": "",
+         "pov": "Gabriel"}])
+    set_story("bible", {"title": "T", "characters": [
+        {"name": "Nell Hartley", "voice": "Right. Let's see it, then."},
+        {"name": "Gabriel Ashford", "voice": "It was my mother's."}]})
+    set_story("title", "T")
+    writer.run_writer()
+    assert "told from Nell Hartley's point of view" in stub_writer[0]
+    assert "not a line to quote): Right. Let's see it, then." in stub_writer[0]
+    assert "told from Gabriel Ashford's point of view" in stub_writer[1]
+    assert "Nell Hartley's point of view" not in stub_writer[1]

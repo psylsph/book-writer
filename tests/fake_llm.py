@@ -72,7 +72,7 @@ class FakeLLM:
 
     def __init__(self, models=("fake",), fail_after=None, stream=False,
                  usage=True, refuse_chapter=None, reviewer_issues=None,
-                 reject_json_mode=False):
+                 reject_json_mode=False, canon_facts=None):
         self.models = list(models)
         self.fail_after = fail_after        # drop the connection after N calls
         self.stream = stream
@@ -80,6 +80,7 @@ class FakeLLM:
         self.refuse_chapter = refuse_chapter  # writer refuses this chapter
         self.reviewer_issues = reviewer_issues  # issues the reviewer reports
         self.reject_json_mode = reject_json_mode  # 400 on response_format
+        self.canon_facts = canon_facts      # the brief's facts, as listed
         self.kinds = {}
         self.calls = []                      # [{"kind", "payload"}]
         self.chat_calls = 0
@@ -91,9 +92,13 @@ class FakeLLM:
                 ("Expand the creative brief", "expand"),
                 ("Decide how many chapters", "suggest"),
                 ("You are a story architect", "architect"),
+                ("List the FIRM FACTS", "canon"),
+                ("FACT FROM THE AUTHOR'S BRIEF", "canon_question"),
                 ("planning the chapter outline", "planner"),
+                ("critique this chapter outline", "plan_critique"),
                 ("lore keeper", "researcher"),
                 ("Analyse this chapter", "extractor"),
+                ("finished novel", "final_read"),
                 ("Review this chapter draft", "reviewer"),
                 ("You are revising", "reviser"),
                 ("Copy-edit Chapter", "polisher"),
@@ -127,9 +132,19 @@ class FakeLLM:
                 "notes": "", "characters": [
                     {"name": "Aria", "role": "protagonist",
                      "description": "surveyor"}]})
+        if kind == "canon":
+            return json.dumps({"facts": self.canon_facts or []})
+        if kind == "canon_question":
+            return json.dumps({"contradicts": False, "quote": "", "why": ""})
         if kind == "planner":
             return json.dumps([{"title": "One", "summary": "a"},
                                {"title": "Two", "summary": "b"}])
+        if kind == "plan_critique":
+            plan = unfence(prompt, "plan")
+            return json.dumps({"critique": "kept the plan",
+                               "chapters": json.loads(plan) if plan else []})
+        if kind == "final_read":
+            return "The arc holds and the ending is earned."
         if kind == "researcher":
             return "Brief: Aria finds the letter."
         if kind == "extractor":

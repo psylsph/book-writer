@@ -239,3 +239,20 @@ def test_the_installed_menu_prompt_sends_its_choices(tmp_path, seams):
                             choices=[("k", "keep"), ("u", "undo")]) == "u"
     assert seen["choices"] == [["k", "keep"], ["u", "undo"]]
     assert seen["details"] == "+ x"
+
+
+def test_an_unwritable_answered_record_never_loses_the_answer(tmp_path, monkeypatch):
+    # answered.json only tells a retry it was a duplicate: failing to write it
+    # must not stop the child from getting the answer it waited for.
+    from shared import webanswer as wa
+    asked = wa.write_question(tmp_path, ">")
+    wa.write_answer(tmp_path, asked["id"], "yes")
+    real = wa._write_json
+
+    def failing(path, data):
+        if path.name == wa.ANSWERED:
+            raise OSError("disk full")
+        return real(path, data)
+
+    monkeypatch.setattr(wa, "_write_json", failing)
+    assert wa.read_answer(tmp_path, asked["id"]) == "yes"

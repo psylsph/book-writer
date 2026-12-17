@@ -224,6 +224,8 @@ def format_bible_markdown(bible):
                     if c.get("aliases") else "")
             lines.append(f"- **{c['name']}**{also}{role}: "
                          f"{c.get('description', '')}")
+            if c.get("voice"):
+                lines.append(f"  - Voice: {c['voice']}")
     else:
         lines.append("(none)")
     lines += ["", "## World", "", bible.get("world", "") or "(none)", ""]

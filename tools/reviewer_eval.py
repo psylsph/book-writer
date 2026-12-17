@@ -38,6 +38,7 @@ from agents import reviewer  # noqa: E402
 from shared import llm_client, prompts  # noqa: E402
 from shared.story import reset_story, set_story  # noqa: E402
 from tools import reviewer_prompts  # noqa: E402
+from tools.eval_stats import rate_ci  # noqa: E402
 from tools.reviewer_cases import (BIBLE, BRIEF, CASES, CHAPTERS,  # noqa: E402
                                   NUMBER, PLANTED_TYPES, TITLE, chronology)
 
@@ -81,9 +82,13 @@ def summarize(runs, seconds, tokens):
         "unreadable": unreadable,
         "false_alarm_rate": rate(sum(r["outcome"] == "false_alarm"
                                      for r in clean), len(clean)),
+        "false_alarm_ci": rate_ci(
+            [r["outcome"] == "false_alarm" for r in clean]),
         "false_alarms": sum(r["outcome"] == "false_alarm" for r in clean),
         "recall_any": rate(sum(r["outcome"] in ("typed", "found")
                                for r in errors), len(errors)),
+        "recall_any_ci": rate_ci(
+            [r["outcome"] in ("typed", "found") for r in errors]),
         "recall_typed": rate(sum(r["outcome"] == "typed" for r in errors),
                              len(errors)),
         "by_type": {k: f"{typed}/{n} (any {found})"
@@ -181,8 +186,10 @@ def run_target(label, url, model, cases, opts, runs=1, verbose=False):
 
 COLUMNS = [("unreadable", "unreadable", "{}"),
            ("recall_any", "found any", "{:.2f}"),
+           ("recall_any_ci", "95% CI", "{}"),
            ("recall_typed", "right type", "{:.2f}"),
            ("false_alarm_rate", "FALSE ALARM", "{:.2f}"),
+           ("false_alarm_ci", "95% CI", "{}"),
            ("false_alarms", "(count)", "{}"),
            ("sec_per_chapter", "s/chapter", "{:.1f}"),
            ("tokens", "tokens", "{:,}")]
@@ -230,7 +237,7 @@ def main(argv=None):
                         metavar="LABEL")
     parser.add_argument("--reasoning-effort", action="append", default=[],
                         metavar="LABEL=EFFORT",
-                        help="reasoning effort for this target (low, medium, xhigh); "
+                        help="reasoning effort for this target (low, medium, high, xhigh); "
                              "default: the agent's built-in default")
     parser.add_argument("--temperature", action="append", default=[],
                         metavar="LABEL=T")

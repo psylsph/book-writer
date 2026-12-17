@@ -178,6 +178,9 @@ def test_report_shows_the_verdict_and_unfound_scenes():
     assert "TOO LONG" in text and "about 50,000" in text
     assert "*(quote not found in the seed)*" in text
     assert "more Saturday scenes" in text
+    # the questions are in the report, before anyone chooses to answer them
+    assert "## Questions (choose 'answer' to reply)" in text
+    assert "1. Is there a subplot for the hosts?" in text
 
 
 # ---------------------------------------------------------------- the step
@@ -232,7 +235,9 @@ def test_answers_expand_the_seed_which_is_reviewed_again(tmp_path,
     _answers(monkeypatch, "a", "Yes: the hosts are divorcing", "", "",
              "k", "d", "r")
     out = seed_review.run_seed_review(SEED)
-    assert (out["chapters"], out["words_per_chapter"]) == (14, 2500)
+    # the configured 2,000 words a chapter is kept; the recommended length
+    # (14 x 2,500 = 35,000) is kept as a total: 18 chapters
+    assert (out["chapters"], out["words_per_chapter"]) == (18, 2000)
     assert out["seed"] == EXPANDED
     assert out["clarifications"] == []              # built into the seed
     assert "the hosts are divorcing" in expansions[0]["prompt"]
@@ -800,7 +805,22 @@ def test_the_recommendation_stays_inside_the_stated_range(tmp_path):
     a = seed_review.parse_assessment(json.dumps(_assessment(
         recommended={"chapters": 10, "words_per_chapter": 2000})), SEED, 5)
     a["stated"]["words_range"] = (1500, 1700)
-    assert seed_review.recommended_size(a, 1600)["words_per_chapter"] == 1700
+    # the author's target (1,600, inside their range), not the model's 2,000
+    size = seed_review.recommended_size(a, 1600)
+    assert size["words_per_chapter"] == 1600
+    assert size["chapters"] == 12                  # 10 x 2,000 words, at 1,600
+
+
+def test_the_configured_chapter_length_beats_the_models(tmp_path, capsys):
+    """A per-book 2,500 words a chapter was silently written at the 2,800 the
+    review preferred. The model sizes the book; the author sets the length."""
+    _config(tmp_path)
+    a = seed_review.parse_assessment(json.dumps(_assessment(
+        recommended={"chapters": 8, "words_per_chapter": 2800})), SEED, 5)
+    size = seed_review.recommended_size(a, 2500)
+    assert size["words_per_chapter"] == 2500
+    assert size["chapters"] == 9                   # 8 x 2,800 = 22,400 words
+    assert "keeping 2,500 words a chapter" in capsys.readouterr().out
 
 
 def test_the_authors_range_wins_over_one_an_expansion_added():
@@ -864,5 +884,182 @@ def test_the_architect_strips_lengths_from_the_seed_and_answers(tmp_path,
 
 
 def test_a_rerun_with_the_unstripped_seed_file_is_the_same_run():
-    assert pipeline._norm_seed(RANGE_SEED) == pipeline._norm_seed(
+    assert pipeline._norm_seeds(RANGE_SEED) & pipeline._norm_seeds(
         seed_review.strip_chapter_length(RANGE_SEED)[0])
+
+
+def test_a_run_saved_before_the_chapter_count_was_kept_still_resumes():
+    # run 20261216-095752-d05f: its saved seed had lost "Eight chapters" with
+    # the length; once the count was kept, the author's own seed file no
+    # longer matched and the resume stopped as "a DIFFERENT seed"
+    given = "# T\n\n## Length\n\nEight chapters of about 2,000 words each.\n"
+    saved_then = "# T\n\n## Length\n\n"
+    saved_now = seed_review.strip_chapter_length(given)[0]
+    assert "Eight chapters." in saved_now
+    for saved in (saved_then, saved_now):
+        assert pipeline._norm_seeds(given) & pipeline._norm_seeds(saved)
+    assert not pipeline._norm_seeds(given) & pipeline._norm_seeds("# U\n")
+
+
+# ------------------------------------------- auto mode must not invent canon
+
+def _unstated(**over):
+    """An assessment of a seed that states no length the reviewer can quote."""
+    return _assessment(
+        stated={"total_words": None, "words_per_chapter": None,
+                "chapters_min": None, "chapters_max": None, "quote": ""},
+        scenes=[], verdict="about_right", **over)
+
+
+def test_auto_drops_a_suggestion_that_invents_the_book_size(
+        tmp_path, monkeypatch, capsys):
+    """Auto mode has no author to catch it, so a suggestion that settles a size
+    the seed never states must not be built in: a real run folded "Requested:
+    8 chapters x 2,000 words" into the seed as canon."""
+    _config(tmp_path, "  seed_review: auto\n")          # num_chapters: 5
+    _llm(monkeypatch, _unstated(questions=[
+        {"question": "Should this be 8 chapters?", "why": "the material",
+         "default": "Yes: 8 chapters of 2,000 words."},
+        {"question": "POV?", "why": "voice",
+         "default": "Alternating Stuart and Kirsty."}]))
+    expansions = _expander(monkeypatch, EXPANDED)
+    _never_prompts(monkeypatch)
+
+    out = seed_review.run_seed_review(SEED)
+
+    prompt = expansions[0]["prompt"]
+    assert "8 chapters" not in prompt             # not carried into the seed
+    assert "Alternating Stuart and Kirsty." in prompt
+    assert "dropped a suggestion, it invents a size" in capsys.readouterr().out
+    assert out["seed"] == EXPANDED
+
+
+def test_auto_drops_a_suggestion_the_seed_does_not_support():
+    # the run that motivated it: "a defect discovered at chapter 9" became
+    # canon in a seed with no chapter 9
+    seed = "# Renovation\n\nStuart and Kirsty restore a cottage.\n"
+    a = {"stated": {}}
+    allowed, reason = seed_review._auto_allowed(
+        {"question": "More conflict?", "why": "",
+         "default": "A defect is discovered at chapter 9."}, a, 14, seed)
+    assert not allowed and "chapter 9" in reason
+    # a chapter the seed has, or a new name (filling an open cast), is fine
+    for default in ("Yes, as in Chapter 2.",
+                    "Yes, and their builder Mortimer quits."):
+        assert seed_review._auto_allowed(
+            {"question": "q", "why": "", "default": default}, a, 14,
+            seed + "\n## Chapter 2: Rot\n")[0], default
+
+
+def test_auto_keeps_a_size_the_seed_itself_states():
+    """The rule refuses inventions, not the author's own words: when the seed
+    states the number and the quote checks out, a suggestion may repeat it."""
+    q = {"question": "Keep 5 chapters?", "why": "the seed says so",
+         "default": "Yes: 5 chapters."}
+    assert seed_review._auto_allowed(
+        q, {"stated": {"chapters_min": 5, "quote": "five chapters"}}, 5) == \
+        (True, "")
+
+
+# ------------------------------------------- auto: a round must not narrow it
+# Run 20261215-184028-df03: auto rounds turned an eight-week story into one
+# day, the plan fell from 14 chapters to 5, and five chapters restaged it.
+
+UNSIZED = {"total_words": None, "words_per_chapter": None,
+           "chapters_min": None, "chapters_max": None, "quote": ""}
+
+
+def test_auto_undoes_a_round_that_shrinks_the_book(tmp_path, monkeypatch,
+                                                   capsys):
+    _config(tmp_path, "  seed_review: auto\n")
+    calls = _llm(monkeypatch,
+                 _assessment(stated=UNSIZED,
+                             recommended={"chapters": 14,
+                                          "words_per_chapter": 2000}),
+                 _assessment(stated=UNSIZED,
+                             recommended={"chapters": 5,
+                                          "words_per_chapter": 2000}))
+    _expander(monkeypatch, EXPANDED)
+    _never_prompts(monkeypatch)
+    out = seed_review.run_seed_review(SEED)
+    assert len(calls) == 2
+    assert out["seed"] == SEED                      # the round is undone
+    assert out["chapters"] == 14                    # and its size with it
+    assert "shrank the book from 14 to 5 chapters" in capsys.readouterr().out
+    record = json.loads((tmp_path / "out" / "state" / "seed.json").read_text())
+    assert record["current"] == SEED
+    # never lose generated text: the undone expansion is still on disk
+    assert (tmp_path / "out" / "interim" / "seed_round_01.md").read_text() \
+        == EXPANDED
+
+
+def test_auto_keeps_a_round_that_only_trims_the_plan(tmp_path, monkeypatch):
+    _config(tmp_path, "  seed_review: auto\n")
+    _llm(monkeypatch,
+         _assessment(stated=UNSIZED,
+                     recommended={"chapters": 14, "words_per_chapter": 2000}),
+         _assessment(stated=UNSIZED, questions=[],
+                     recommended={"chapters": 12, "words_per_chapter": 2000}))
+    _expander(monkeypatch, EXPANDED)
+    _never_prompts(monkeypatch)
+    out = seed_review.run_seed_review(SEED)
+    assert out["seed"] == EXPANDED and out["chapters"] == 12
+
+
+def test_shrinking_is_measured_from_the_unexpanded_seed():
+    assert seed_review.shrank(14, 5) and seed_review.shrank(14, 10)
+    assert not seed_review.shrank(14, 11) and not seed_review.shrank(14, 20)
+    assert not seed_review.shrank(None, 5) and not seed_review.shrank(14, None)
+
+
+EIGHT_WEEKS = "# Renovation\n\nOver eight weeks, one chapter per 3-5 story-days.\n"
+
+
+def _suggestion(default):
+    return {"question": "How long does the story run?", "why": "pacing",
+            "default": default}
+
+
+def test_auto_refuses_a_suggestion_that_changes_the_seeds_timespan(tmp_path):
+    _config(tmp_path)
+    a = {"stated": dict(UNSIZED)}
+    allowed, why = seed_review._auto_allowed(
+        _suggestion("The pair is confined to a single day."), a, None,
+        EIGHT_WEEKS)
+    assert not allowed and "8 weeks" in why
+    # the seed's own span, pacing inside it, or a seed with no span: allowed
+    for default, seed in (("The story spans eight weeks.", EIGHT_WEEKS),
+                          ("Two days later the roof goes on.", EIGHT_WEEKS),
+                          ("It takes place over a single day.", SEED_NO_SPAN)):
+        assert seed_review._auto_allowed(_suggestion(default), a, None,
+                                         seed)[0], default
+
+
+SEED_NO_SPAN = "# Renovation\n\nA couple restore a cottage.\n"
+
+
+def test_auto_drops_the_timespan_change_and_builds_the_rest(tmp_path,
+                                                            monkeypatch, capsys):
+    _config(tmp_path, "  seed_review: auto\n")
+    _llm(monkeypatch,
+         _assessment(stated=UNSIZED, questions=[
+             _suggestion("The pair is confined to a single day."),
+             {"question": "POV?", "why": "voice", "default": "Alternating."}]),
+         _assessment(stated=UNSIZED, questions=[]))
+    expansions = _expander(monkeypatch, EXPANDED)
+    _never_prompts(monkeypatch)
+    seed_review.run_seed_review(EIGHT_WEEKS)
+    prompt = expansions[0]["prompt"]
+    assert "Alternating." in prompt and "single day" not in prompt
+    assert "changes the timespan the seed states" in capsys.readouterr().out
+
+
+def test_an_unreadable_review_is_asked_once_more(tmp_path, monkeypatch, capsys):
+    """A review cut off mid-JSON (a 10,000-token runaway) skipped the review
+    and the size check; one retry recovers it."""
+    _config(tmp_path, "  seed_review: warn\n")
+    calls = _llm(monkeypatch, '{"verdict": "about_right", "stated": {"cha',
+                 _assessment(verdict="about_right", questions=[]))
+    out = seed_review.run_seed_review(SEED, num_chapters=3)
+    assert out["chapters"] == 3 and len(calls) == 2
+    assert "asking once more" in capsys.readouterr().out

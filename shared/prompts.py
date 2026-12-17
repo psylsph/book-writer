@@ -50,6 +50,21 @@ PLANNER = (
     "the author's own chapters." + _JSON_ONLY
 )
 
+# One reflection pass over the generated outline (book.plan_critique). The
+# planner cannot see its own habits; naming them explicitly is what makes the
+# pass useful. Modelled on the critique step in EQ-bench's longform benchmark
+# (see CREDITS.md).
+PLANNER_CRITIC = (
+    "You are a developmental editor reviewing a chapter plan before it is "
+    "written. You find the places where the plan has fallen into a language "
+    "model's habits - a safe or over-explained ending, every thread tied with "
+    "a bow, a twist that was never set up, escalation for spectacle, "
+    "characters acting to serve the plot, a middle that repeats a beat or "
+    "summarises instead of dramatising, and the difficult scene the premise "
+    "promises being avoided. You revise only what the story needs; the "
+    "author's material, names and chapter count stay." + _JSON_ONLY
+)
+
 RESEARCHER = (
     "You are the lore keeper for a novel. You prepare terse working notes "
     "for one chapter at a time: who is on the page and what they want, "
@@ -152,6 +167,21 @@ REVISER = (
     "outline gap, where you add the missing beat. You "
     "always return the complete chapter prose, with no headings and no "
     "commentary."
+)
+
+# The whole-book read (book.final_read). Per-chapter reviews see one chapter;
+# this sees the arc, the pacing and whether the ending was earned. Report only:
+# it never rewrites a line. Modelled on the final judging pass in EQ-bench's
+# longform benchmark (see CREDITS.md).
+FINAL_READER = (
+    "You are a developmental editor reading a finished novel as a whole. You "
+    "judge it as one story, not chapter by chapter: whether the arc builds, "
+    "whether the pacing sags or rushes, whether each character's change is "
+    "earned by what they do, whether threads are left unresolved or "
+    "contradicted, whether beats or images repeat, and whether the ending "
+    "lands. You name chapter numbers and quote briefly as evidence. You never "
+    "rewrite or summarise the book; you report what a careful editor would "
+    "tell the author."
 )
 
 POLISHER = (

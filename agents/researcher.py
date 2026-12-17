@@ -13,7 +13,9 @@ passed to the model as quoted data. The invented world always wins.
 from shared import web_search
 from shared.story import STORY, set_story
 from shared import prompts
-from shared.llm_utils import extract_json
+import re
+
+from shared.llm_utils import extract_json, extract_json_list
 from shared.llm_client import AbortRun, EndpointUnavailable, generate_with_wait
 from shared.output import chapter_filename, save_interim
 from shared.resume import save_state
@@ -24,17 +26,44 @@ def _log_dropped(query, term):
           f"'{term}' (web_search.banned_terms).")
 
 
+# A compound claim ("an 1870s palm house is glazed with replaceable panes,
+# with toughened or safety glass options") is one a search result can rarely
+# settle whole, so the verifier answers "unclear": 0 of 3 verified for most
+# chapters of an 8-chapter run. The prompt asks for one fact per claim; a
+# claim that still joins a second fact on is cut back to its first clause.
+_SECOND_FACT = re.compile(
+    r"(?:;|,\s*(?:with|and|but|while|which|whereas|as well as|including|"
+    r"although|though)\b|\s+as well as\b|\s+while\b|\s+whereas\b)",
+    re.IGNORECASE)
+MIN_CLAIM_WORDS = 5
+
+
+def atomic_claim(claim):
+    """`claim` cut back to its first fact when it joins on a second one
+    (a semicolon, ", with ...", ", and ...", "... while ..."). A first clause
+    too short to stand as a fact keeps the claim whole."""
+    claim = " ".join(str(claim).split()).strip()
+    match = _SECOND_FACT.search(claim)
+    if not match:
+        return claim
+    first = claim[:match.start()].rstrip(" ,;:")
+    if len(first.split()) < MIN_CLAIM_WORDS:
+        return claim
+    return first if first.endswith((".", "!", "?")) else first + "."
+
+
 def _claims_from(raw, forbidden, limit, seen):
     """Parse proposed claims; drop any whose query mentions a banned term or
-    repeats one already searched. Returns [{"claim", "query"}]."""
-    items = extract_json(raw, expect="array")
+    repeats one already searched. Returns [{"claim", "query"}], each claim
+    cut back to one fact (atomic_claim)."""
+    items = extract_json_list(raw, "claims")
     claims = []
     for item in items if isinstance(items, list) else []:
         if isinstance(item, str):
             item = {"claim": item, "query": item}
         if not isinstance(item, dict):
             continue
-        claim = " ".join(str(item.get("claim", "")).split())
+        claim = atomic_claim(item.get("claim", ""))
         proposed = item.get("query") or claim
         queries = web_search.safe_queries(
             [proposed], forbidden_terms=forbidden, limit=1,
@@ -114,14 +143,15 @@ Setting: {bible.get('world', '')[:600]}
 {done}
 Pick up to {limit} concrete REAL-WORLD claims this chapter depends on, such as how a real profession, procedure, place, technology or custom works, that a reader could check. Skip invented elements and anything not checkable on the web.
 Rules:
+- Each claim is ONE simple, checkable fact: one subject and one thing said about it, in one short sentence. No "and", "with", "while" or lists joining a second fact on; split those into separate claims or keep the one that matters most. Good: "Victorian palm houses were glazed with overlapping panes." Bad: "A palm house is glazed with replaceable panes, with toughened or safety glass options."
 - Each query is generic and factual. Never include character names, plot details or anything from the story's invented world.
 - No explicit or sexual content in any query.
 - Return [] if nothing real-world needs checking.
 
-Return ONLY a JSON array: [{{"claim": "a checkable statement", "query": "a short web search query"}}]"""
+Return ONLY a JSON object: {{"claims": [{{"claim": "one checkable fact", "query": "a short web search query"}}]}}"""
     try:
         raw = generate_with_wait(prompt, system=prompts.FACT_CHECKER,
-                                 agent="researcher")
+                                 agent="researcher", json_mode=True)
         claims = _claims_from(raw, forbidden, limit, seen)
     except AbortRun:
         raise
@@ -162,10 +192,10 @@ Return ONLY a JSON array: [{{"claim": "a checkable statement", "query": "a short
 
 For each claim return an object:
 {"claim_id": 1, "verdict": "supported" or "contradicted" or "unclear", "source": <the [n] of the result that settles it, or null>, "evidence": "an exact quote copied from that result", "note": "if contradicted: the correct fact in one sentence"}
-Use "unclear" unless a result directly addresses the claim. Return ONLY a JSON array, one object per claim.""",
-                system=prompts.VERIFIER, agent="verifier")
+Use "unclear" unless a result directly addresses the claim. Return ONLY a JSON object {"verdicts": [...]}, one object per claim.""",
+                system=prompts.VERIFIER, agent="verifier", json_mode=True)
             verdicts = web_search.validate_verdicts(
-                claims, extract_json(raw, expect="array"))
+                claims, extract_json_list(raw, "verdicts"))
             if ws["double_check"]:
                 verdicts = _double_check(n, verdicts)
         except AbortRun:

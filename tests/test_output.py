@@ -103,7 +103,8 @@ def test_format_bible_markdown_sections():
         "genre": "mystery",
         "tone": "spare",
         "characters": [{"name": "Aria", "role": "protagonist",
-                        "description": "a keeper"}],
+                        "description": "a keeper",
+                        "voice": '"The light must hold."'}],
         "world": "An island.",
         "constraints": ["All characters are adults."],
         "notes": "Very explicit, no euphemisms.",
@@ -111,6 +112,7 @@ def test_format_bible_markdown_sections():
     text = format_bible_markdown(bible)
     assert "# My Book - Story Bible" in text
     assert "- **Aria** (protagonist): a keeper" in text
+    assert '  - Voice: "The light must hold."' in text
     assert "- All characters are adults." in text
     assert "Very explicit, no euphemisms." in text
 

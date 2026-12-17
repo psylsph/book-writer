@@ -55,6 +55,26 @@ def test_llm_extras_do_not_duplicate_seed_characters(tmp_path, monkeypatch):
     assert [c["name"] for c in bible["characters"]] == ["Carole", "Henry"]
 
 
+def test_a_seed_character_keeps_the_llm_voice_sample(tmp_path, monkeypatch):
+    """The seed's description wins, but only the model has a voice sample:
+    dropping it left every seed character without one."""
+    path = tmp_path / "config.yaml"
+    path.write_text(f'output:\n  directory: "{tmp_path / "out"}"\n')
+    load_config(path)
+    reset_story()
+    seed = "# Story\n\n## Characters\n\n- **Carole** - supporting. Nosy.\n"
+    llm_bible = {"title": "S", "characters": [
+        {"name": "Carole", "description": "the model's version",
+         "voice": "\"I only asked, dear.\""}]}
+    monkeypatch.setattr(architect, "generate_with_wait",
+                        lambda p, **k: json.dumps(llm_bible))
+    bible = architect.run_architect(seed)
+    char = bible["characters"][0]
+    assert char["name"] == "Carole"
+    assert char["description"] == "supporting. Nosy."   # the seed's, verbatim
+    assert char["voice"] == "\"I only asked, dear.\""
+
+
 # ------------------------------------------ fix 5: canonical names in state
 
 CANON = ["Elizabeth Hale", "Tom", "Lisa"]

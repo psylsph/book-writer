@@ -6,9 +6,11 @@ sentence-opening words, quoted phrases), and character-name near-misses.
 Pure functions - no LLM, fully unit-testable.
 """
 
+import json
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from pathlib import Path
 
 # tokens that look like names but never are
 _NOT_NAMES = {
@@ -18,6 +20,16 @@ _NOT_NAMES = {
     "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
     "Sunday", "January", "February", "March", "April", "May", "June", "July",
     "August", "September", "October", "November", "December",
+    # feasts and quarter days: calendar words, not people or places (a
+    # re-draft was refused for "Michaelmas" as an invented name)
+    "Christmas", "Easter", "Michaelmas", "Martinmas", "Candlemas",
+    "Lammas", "Whitsun", "Hogmanay", "Halloween", "Hallowe'en",
+    "Lent", "Advent", "Shrovetide",
+    # family address: "Gran said" is a relationship, not a new character (a
+    # re-draft was refused for "Gran" as an invented name)
+    "Gran", "Granny", "Grandma", "Grandad", "Granda", "Grandpa", "Nana",
+    "Nan", "Mum", "Mam", "Mammy", "Mummy", "Mom", "Ma", "Dad", "Da", "Daddy",
+    "Pa", "Papa", "Mama", "Auntie", "Aunty",
 }
 
 # words never allowed as 'banned words' when unquoted (from phrases like
@@ -416,6 +428,155 @@ def repeated_phrase_finding(text, earlier_texts, names=(), n=6, min_prior=2):
                       f"imagery and phrasing: {listing}"}
 
 
+# ------------------------------------------- recurring gestures across a book
+
+# Run 20261216-095752-d05f closed scenes on "neither of them said anything
+# about it" in five of eight chapters, and a hand went into a pocket in most:
+# a tic the exact-phrase check above misses, because the person and the
+# pronoun change ("she put her hand in her pocket" / "he put his hands in his
+# pockets") and the phrase is shorter than its six words. Here names and
+# pronouns are normalised, plurals folded, and a 4-word phrase counts when
+# EARLIER chapters used it too - from chapter 3 on, while it is still cheap
+# to vary.
+_PRONOUNS = {"he", "she", "they", "him", "her", "them", "his", "their",
+             "hers", "theirs", "himself", "herself", "themselves", "i", "me",
+             "my", "we", "us", "our", "you", "your"}
+# common enough in any prose that two of them do not make a tic
+_GESTURE_FILLER = {
+    "time", "long", "way", "moment", "little", "first", "last", "going",
+    "know", "think", "get", "got", "make", "made", "even", "still", "only",
+    "more", "some", "other", "now", "here", "very", "too", "much", "well",
+    "right", "good", "before", "after", "again", "something", "about",
+    "were", "where", "which", "who", "will", "can", "into", "through",
+}
+GESTURE_WORDS = 4
+
+
+def _gesture_tokens(text, name_set):
+    """(raw tokens, normalised tokens): names -> NAME, pronouns -> PRO,
+    plural -s folded ('hands' = 'hand')."""
+    raw = _tokens(text)
+    norm = []
+    for t in raw:
+        if t in name_set or (t.endswith("'s") and t[:-2] in name_set):
+            norm.append("NAME")
+        elif t in _PRONOUNS:
+            norm.append("PRO")
+        elif len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
+            norm.append(t[:-1])
+        else:
+            norm.append(t)
+    return raw, norm
+
+
+# a gesture is often made of these ("said nothing", "looked back", "turned
+# away"): they count as content here, unlike in the exact-phrase check
+_GESTURE_FUNCTION = _FUNCTION_WORDS - {"said", "back", "off", "out", "down",
+                                       "up", "over", "into", "no", "not"}
+
+
+def _gesture_informative(gram):
+    """Someone (a name or a pronoun) and two content words that are not
+    filler. Without the person, a recurring 4 words is a place the book
+    keeps returning to ("at the west end", "the north lean-to"), measured
+    as most of the noise on a finished 8-chapter book."""
+    return (any(w in ("NAME", "PRO") for w in gram)
+            and sum(1 for w in gram if w not in ("NAME", "PRO")
+                    and w not in _GESTURE_FUNCTION
+                    and w not in _GESTURE_FILLER) >= 2)
+
+
+def recurring_gestures(text, earlier_texts, names=(), min_chapters=2,
+                       limit=5, n=GESTURE_WORDS):
+    """Phrases in `text` (n+ words, names and pronouns normalised) that at
+    least `min_chapters` EARLIER chapters also use. Returns [(phrase as this chapter words it, number of earlier
+    chapters)], most widespread first; a phrase inside a longer one found
+    is not listed again."""
+    if len(earlier_texts) < min_chapters:
+        return []
+    name_set = _name_parts(names)
+    seen_in = Counter()
+    for earlier in earlier_texts:
+        seen_in.update(set(_grams(_gesture_tokens(earlier, name_set)[1], n)))
+    raw, norm = _gesture_tokens(text, name_set)
+    flags, counts = [False] * len(norm), {}
+    for i, gram in enumerate(_grams(norm, n)):
+        if (seen_in.get(gram, 0) >= min_chapters
+                and _gesture_informative(gram)):
+            flags[i:i + n] = [True] * n
+            counts[i] = seen_in[gram]
+    found = {}
+    for a, b in _spans(flags):
+        phrase = " ".join(raw[a:b])
+        chapters = min(c for k, c in counts.items() if a <= k < b)
+        found[phrase] = max(found.get(phrase, 0), chapters)
+    found = {p: c for p, c in found.items()
+             if not any(p != q and f" {p} " in f" {q} " for q in found)}
+    ranked = sorted(found.items(), key=lambda pc: (-pc[1], -len(pc[0])))
+    return ranked[:limit]
+
+
+def recurring_gesture_finding(text, earlier_texts, names=()):
+    """One lint finding listing this chapter's book-wide tics, or None. A
+    phrase the exact-repeat check (repeated_phrase_finding) already reports
+    is not reported twice."""
+    exact = [phrase for phrase, _ in phrase_repeats(text, earlier_texts, names)]
+    found = [(phrase, count) for phrase, count
+             in recurring_gestures(text, earlier_texts, names)
+             if not any(f" {phrase} " in f" {other} " for other in exact)]
+    if not found:
+        return None
+    listing = "; ".join(f'"{phrase}" (in {count} earlier chapters)'
+                        for phrase, count in found)
+    return {"check": "recurring_gesture",
+            "detail": f"{len(found)} gesture(s) or phrase(s) recur across the "
+                      "book; vary or cut them here (keep one only where it "
+                      f"matters): {listing}"}
+
+
+VOICE_ECHO_WORDS = 6
+
+
+def voice_echoes(text, characters, n=VOICE_ECHO_WORDS):
+    """Passages of `text` copied from a character's bible voice sample.
+
+    The sample is there to show how someone talks, but the writer lifts it
+    word for word, and it carries whatever facts it happened to hold: a
+    measured mystery run had the policeman's sample ("One policeman, two
+    hundred and forty people...") put back into chapter 4 after the author
+    had cut the island to six people. Returns [(name, phrase)], one per
+    copied run of at least `n` words."""
+    def toks(s):
+        return _tokens(str(s).replace("\u2019", "'").replace("\u2018", "'"))
+    words = toks(text)
+    grams = set(_grams(words, n))
+    found = []
+    for char in characters or []:
+        sample = toks(char.get("voice") or "")
+        flags = [False] * len(sample)
+        for i, gram in enumerate(_grams(sample, n)):
+            # three content words: "I don't know what you" is anyone's
+            if gram in grams and _informative(gram, set()):
+                flags[i:i + n] = [True] * n
+        for a, b in _spans(flags):
+            found.append((char.get("name", "?"), " ".join(sample[a:b])))
+    return found
+
+
+def voice_echo_finding(text, characters):
+    """One lint finding for voice-sample lines quoted in the chapter, or
+    None."""
+    found = voice_echoes(text, characters)
+    if not found:
+        return None
+    listing = "; ".join(f'"{phrase}" ({name})' for name, phrase in found)
+    return {"check": "voice_echo",
+            "detail": "the chapter quotes the story bible's voice sample word "
+                      "for word; the sample shows how the character talks, it "
+                      "is not a line to use and its facts may be out of date. "
+                      f"Rewrite these in fresh words that fit the scene: {listing}"}
+
+
 def repeated_phrases_in_book(chapter_texts, names=(), n=6, min_total=3,
                              min_chapters=2, limit=8):
     """Phrases used at least `min_total` times across at least
@@ -563,7 +724,19 @@ def introduced_names(before, after):
     already had ("london" -> "London") is not a new name."""
     known = {w.lower() for w in re.findall(r"[A-Za-z]+", before)}
     return sorted({m for m in _MID_SENTENCE_CAP.findall(after)
-                   if m.lower() not in known})
+                   if not _is_known_word(m, known)})
+
+
+def _is_known_word(word, known):
+    """A day or month, a word `known` holds, or its plural ("the Doyles",
+    "on Saturdays"): three re-drafts of one run were refused for "Monday",
+    "Saturdays", "Wednesday" and "Doyles" as invented names."""
+    if word.rstrip("s") in _NOT_NAMES or word in _NOT_NAMES:
+        return True
+    low = word.lower()
+    return any(form in known for form in
+               (low, low[:-1] if low.endswith("s") else low,
+                low[:-2] if low.endswith("es") else low))
 
 
 # ------------------------------------------------------------- style checks
@@ -622,6 +795,116 @@ def dialogue_ratio(text):
     quoted = sum(1 for line in lines
                  if line.lstrip()[:1] in ('"', "\u201c", "\u2018", "'"))
     return round(quoted / len(lines), 3)
+
+
+# ------------------------------------------------------- slop / staccato
+#
+# Two deterministic prose tics that a local model keeps after the plot is
+# sound: stock phrases ("a shiver ran down her spine") and clipped fragments
+# ("She froze. The door. Open."). The lists are EQ-bench's MIT-licensed slop
+# lists (see CREDITS.md), scored the way their longform benchmark scores them:
+# a word hit weighs 1, a bigram 2, a trigram 8, per 1000 words. The thresholds
+# are opt-in because these are advisory style findings, not facts.
+
+_SLOP_WEIGHTS = (1, 2, 8)
+_SLOP_DATA = None
+
+
+def _slop_lists():
+    """(words, bigrams, trigrams) as lowercase sets, loaded once."""
+    global _SLOP_DATA
+    if _SLOP_DATA is None:
+        path = Path(__file__).with_name("slop_lists.json")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):     # a missing file must not break lint
+            data = {}
+        _SLOP_DATA = tuple(
+            {str(item).lower() for item in data.get(kind) or []}
+            for kind in ("words", "bigrams", "trigrams"))
+    return _SLOP_DATA
+
+
+def _word_tokens(text):
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+# NLTK's English stopword list, which EQ-bench removes before building its
+# bigram and trigram lists ("took a deep breath" is listed as "took deep
+# breath"). N-grams of the raw token stream matched almost none of them.
+_SLOP_STOPWORDS = frozenset("""
+i me my myself we our ours ourselves you you're you've you'll you'd your
+yours yourself yourselves he him his himself she she's her hers herself it
+it's its itself they them their theirs themselves what which who whom this
+that that'll these those am is are was were be been being have has had having
+do does did doing a an the and but if or because as until while of at by for
+with about against between into through during before after above below to
+from up down in out on off over under again further then once here there when
+where why how all any both each few more most other some such no nor not only
+own same so than too very s t can will just don don't should should've now d
+ll m o re ve y ain aren aren't couldn couldn't didn didn't doesn doesn't hadn
+hadn't hasn hasn't haven haven't isn isn't ma mightn mightn't mustn mustn't
+needn needn't shan shan't shouldn shouldn't wasn wasn't weren weren't won
+won't wouldn wouldn't
+""".split())
+
+
+def slop_index(text, per_words=1000):
+    """Weighted stock-phrase hits per `per_words` words (higher is worse).
+
+    Words are counted on the whole token stream; bigrams and trigrams on the
+    stream with stopwords removed, as the lists were built ("she could not
+    help but feel" -> "could help feel"). A phrase split across a line break
+    still hits. Empty text scores 0."""
+    words = _word_tokens(text)
+    if not words:
+        return 0.0
+    words_set, bigrams, trigrams = _slop_lists()
+    hits = sum(1 for w in words if w in words_set) * _SLOP_WEIGHTS[0]
+    content = [w for w in words if w not in _SLOP_STOPWORDS]
+    hits += _SLOP_WEIGHTS[1] * sum(
+        1 for i in range(len(content) - 1)
+        if " ".join(content[i:i + 2]) in bigrams)
+    hits += _SLOP_WEIGHTS[2] * sum(
+        1 for i in range(len(content) - 2)
+        if " ".join(content[i:i + 3]) in trigrams)
+    return round(hits * per_words / len(words), 3)
+
+
+_QUOTE_CHARS = {'"', "'", "\u201c", "\u201d", "\u2018", "\u2019"}
+
+
+def _opens_with_quote(text):
+    stripped = (text or "").lstrip()
+    return bool(stripped) and stripped[0] in _QUOTE_CHARS
+
+
+def staccato_index(text, short_sentence_len=4, short_paragraph_len=5,
+                   per_chars=1000):
+    """Short sentences and short paragraphs per `per_chars` characters.
+
+    Dialogue is ignored: a one-word reply is craft, not a fragment. A short
+    paragraph counts even when its sentences are long enough individually -
+    the tic is the block that stops before it says anything. Higher is worse.
+    """
+    text = text or ""
+    total = len(text)
+    if not total:
+        return 0.0
+    shorts = 0
+    for sentence in _sentences(text):
+        if _opens_with_quote(sentence):
+            continue
+        if len(_word_tokens(sentence)) <= short_sentence_len:
+            shorts += 1
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    for paragraph in paragraphs:
+        first = paragraph.splitlines()[0] if paragraph else ""
+        if _opens_with_quote(first):
+            continue
+        if len(_word_tokens(paragraph)) <= short_paragraph_len:
+            shorts += 1
+    return round(shorts * per_chars / total, 3)
 
 
 # Quoted speech, removed before POV and tense are judged: a past-tense,
@@ -812,6 +1095,8 @@ def style_metrics(text, style=None):
         "sentences": len(_sentences(text)),
         "sentence_cv": sentence_length_cv(text),
         "hedges_per_1000": hedges_per_1000(text),
+        "slop_index": slop_index(text),
+        "staccato_index": staccato_index(text),
         "dialogue_ratio": dialogue_ratio(text),
         "pov": pov,
         "pov_share": pov_share,
@@ -869,6 +1154,12 @@ def style_rules(style, constraints=()):
                      "\"seemed to\" or \"somehow\" happened.")
     if _style_number(style, "min_sentence_cv") is not None:
         lines.append("Vary sentence length: short sentences among long ones.")
+    if _style_number(style, "max_slop_index") is not None:
+        lines.append("Avoid stock phrases and stock metaphor; use one "
+                     "specific detail from this scene instead.")
+    if _style_number(style, "max_staccato_index") is not None:
+        lines.append("Vary sentence and paragraph length; let some sentences "
+                     "run instead of writing everything in clipped fragments.")
     pov = str(style.get("pov") or "").strip().lower()
     if pov in ("first", "second", "third"):
         lines.append(f"Narrate in the {pov} person.")
@@ -927,6 +1218,26 @@ def style_findings(text, style, book_scope=False):
                       f"{metrics['sentence_cv']}, min {min_cv}); vary the "
                       "rhythm - a short sentence after a long one, a "
                       "fragment at the beat that matters",
+        })
+
+    max_slop = _style_number(style, "max_slop_index")
+    if max_slop is not None and metrics["slop_index"] > max_slop:
+        findings.append({
+            "check": "slop",
+            "detail": f"stock-phrase density is {metrics['slop_index']:.1f} "
+                      f"per 1000 words (max {max_slop:g}); replace the "
+                      "clichés with specific detail from this scene",
+        })
+
+    max_staccato = _style_number(style, "max_staccato_index")
+    if (max_staccato is not None
+            and metrics["staccato_index"] > max_staccato):
+        findings.append({
+            "check": "staccato",
+            "detail": f"{metrics['staccato_index']:.1f} short sentences or "
+                      f"paragraphs per 1000 characters (max "
+                      f"{max_staccato:g}); let some sentences and paragraphs "
+                      "run, and give a beat room before the next fragment",
         })
 
     wanted_pov = str(style.get("pov") or "").strip().lower()
@@ -994,8 +1305,44 @@ def _alive_action_re(name):
         rf"\b{n}\b(?![\'\u2019]s)[^.!?;\n\"\u201c\u201d]{{0,30}}?"
         rf"\b(?i:{_ALIVE_VERBS})\b"
         rf"|(?i:\b(?:said|asked|whispered|replied)\s+){n}\b"
-        rf"|\b{n}[\'\u2019]s\s+(?i:voice|hand|eyes|face|smile)\b"
+        # a voice or a smile is a living person's; a hand, eyes or a face
+        # only when they do something ("Callum's hand elsewhere on the sheet"
+        # is his handwriting, "Callum's face was grey" his body)
+        rf"|\b{n}[\'\u2019]s\s+(?i:voice|smile)\b"
+        rf"|\b{n}[\'\u2019]s\s+(?i:hand|hands|eyes|face)\b"
+        rf"[^.!?;\n\"\u201c\u201d]{{0,20}}?\b(?i:{_ALIVE_VERBS})\b"
     )
+
+
+# someone else is the subject between the name and the verb: "in Callum
+# Reid's own hand, it stood at 21.40"
+_OTHER_SUBJECT = re.compile(
+    r"[\'\u2019]s\s|\b(?:it|he|she|they|we|you|I|who|which|that)\b")
+
+
+def _quoted_spans(text):
+    """(start, end) of each stretch of dialogue in `text`."""
+    spans = [m.span() for m in re.finditer(r"\u201c[^\u201d]*\u201d", text)]
+    spans += [m.span() for m in re.finditer(r'"[^"\n]*"', text)]
+    return spans
+
+
+def _alive_hits(name, text):
+    """`name` acting alive in `text`, leaving out what is not: a verb whose
+    subject is someone else, and dialogue (people talk about the dead: "Callum
+    took it in himself, like he took everything", said of a dead keeper, sent
+    a mystery's chapters back three times)."""
+    quotes = _quoted_spans(text)
+    hits = []
+    for m in _alive_action_re(name).finditer(text):
+        if any(a <= m.start() < b for a, b in quotes):
+            continue
+        gap = m.group(0)[len(name):]
+        if m.group(0).startswith(name) and not gap.startswith(("'s", "\u2019s")) \
+                and _OTHER_SUBJECT.search(gap.rsplit(" ", 1)[0]):
+            continue
+        hits.append(m.group(0))
+    return hits
 
 
 # Strangers-language between people who have already met.
@@ -1027,7 +1374,7 @@ def check_chronology(number, text, cumulative, aliases=None):
         variants = [name] + ([name.split()[0]] if len(name.split()) > 1
                              and len(name.split()[0]) > 2 else [])
         variants += (aliases or {}).get(name, [])  # declared nicknames
-        hits = [h for v in variants for h in _alive_action_re(v).findall(text)]
+        hits = [h for v in variants for h in _alive_hits(v, text)]
         if hits:
             findings.append({
                 "check": "dead_character",

@@ -36,6 +36,8 @@ STATE_KEYS = {
     "unreviewed": False,   # [chapter numbers] finished without a review
     "unrefreshed": False,  # [chapter numbers] edited, story state not yet
                            # re-extracted from the edited text
+    "final_read": False,   # {chapters, report}: the whole-book read, kept so a
+                           # resume does not pay for it again
     "chapter_notes": True, # {drafted_at, edited_at, note}: when each chapter
                            # was finished and what the editor had to give up
                            # on (the web GUI's progress view; nothing reads it
@@ -121,7 +123,8 @@ def _int_keys(value):
 def _empty():
     return {"seed": None, "bible": None, "chapters": None, "summaries": None,
             "chronology": None, "research": {}, "drafts": {}, "final": {},
-            "unreviewed": set(), "unrefreshed": set(), "chapter_notes": {}}
+            "unreviewed": set(), "unrefreshed": set(), "final_read": None,
+            "chapter_notes": {}}
 
 
 def load_state():
@@ -133,6 +136,7 @@ def load_state():
       bible, chapters, summaries, chronology  (None if absent)
       research, drafts, final                   ({chapter_number: text})
       unreviewed, unrefreshed                   (sets of chapter numbers)
+      final_read                                ({chapters, report})
       chapter_notes                             ({chapter_number: {...}})
     Missing keys are None or empty - callers decide whether to skip that
     step or rebuild it from scratch.

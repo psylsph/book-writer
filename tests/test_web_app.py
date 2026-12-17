@@ -43,8 +43,9 @@ def web(tmp_path, monkeypatch):
 
     spawned = []
 
-    def fake_spawn(job, options=None):
+    def fake_spawn(job, options=None, rework=None):
         spawned.append((job, options or job.options or {}))
+        job.rework = rework
         job.started = 1.0
 
     monkeypatch.setattr(module, "_spawn", fake_spawn)
@@ -148,7 +149,10 @@ def test_answering_a_stale_question_is_refused(web, monkeypatch):
     asked = webanswer.write_question(job.control / "ask", ">")
     response = web.client.post(f"/api/runs/{run_id}/answer",
                                json={"id": "not-the-question", "answer": "x"})
-    assert response.status_code == 409
+    # a wrong id is not the same thing as a duplicate: say which it is, and
+    # name the id that would work, so a caller does not have to guess
+    assert response.status_code == 404
+    assert response.json()["current_id"] == asked["id"]
     assert webanswer.read_answer(job.control / "ask", asked["id"]) is None
 
 
@@ -158,7 +162,8 @@ def test_answering_with_nothing_pending_is_refused(web, monkeypatch):
     monkeypatch.setattr(web.module, "_running", lambda pid, run_id: True)
     response = web.client.post(f"/api/runs/{run_id}/answer",
                                json={"id": "abc", "answer": "x"})
-    assert response.status_code == 409
+    assert response.status_code == 404
+    assert response.json()["current_id"] is None
 
 
 def test_status_reports_chapter_progress_from_state(web):
@@ -605,6 +610,22 @@ def test_a_searxng_url_override_points_runs_at_the_sidecar(web, monkeypatch):
     assert config["web_search"]["searxng_url"] == "http://searxng:8080"
 
 
+def test_resuming_a_plan_only_run_can_write_the_book(web):
+    """`resume_book` is documented as writing the book after a plan-only stop,
+    but it re-spawned the run with its own settings and stopped at the same
+    outline again: the book could never be written at all."""
+    run_id = start(web, plan_only=True)
+    job = web.module._job(run_id)
+
+    assert "--plan-only" in web.module._command(job, job.options)
+    assert web.client.post("/api/runs", json={"resume": run_id}).status_code == 200
+    assert "--plan-only" in web.module._command(job, job.options)  # unchanged
+
+    assert web.client.post("/api/runs", json={
+        "resume": run_id, "write_book": True}).status_code == 200
+    assert "--plan-only" not in web.module._command(job, job.options)
+
+
 def test_resume_refreshes_the_endpoint_overrides(web, monkeypatch):
     """A run keeps its config, but the container's LLM/SearXNG addresses are
     deployment facts: resuming must not go back to the old ones."""
@@ -730,6 +751,19 @@ def test_the_event_stream_waits_for_the_last_lines(web, monkeypatch):
     text = web.client.get(f"/api/runs/{run_id}/events").text
     assert "PIPELINE COMPLETE!" in text
     assert text.rstrip().endswith("data: finished")     # not "interrupted"
+
+
+def test_events_stream_ends_for_a_paused_run(web, monkeypatch):
+    """A run stopped by --stop-after (exit 75) is paused, not running: the
+    stream must send `done`, or every open page holds a polling loop for an hour."""
+    run_id = start(web)
+    job = web.module._job(run_id)
+    (job.control / "exit.json").write_text(
+        json.dumps({"exit_code": web.module.PAUSED_EXIT, "finished": job.started + 1}))
+    monkeypatch.setattr(web.module, "_running", lambda pid, rid: False)
+    job.drained.set()
+    text = web.client.get(f"/api/runs/{run_id}/events").text
+    assert text.rstrip().endswith("data: paused")
 
 
 # ------------------------------------------------ progress: estimate and notes
@@ -889,6 +923,8 @@ def test_the_config_endpoint_lists_the_settings_with_their_values(web):
     assert settings["book.style.pov"]["value"] == "third"
     assert settings["agents.reviewer.enabled"]["value"] is True
     assert settings["llm.reasoning_effort"]["value"] == "none"
+    assert "high" in settings["llm.reasoning_effort"]["choices"]
+    assert "high" in settings["agents.reviewer.reasoning_effort"]["choices"]
     assert settings["book.style.pov"]["choices"] == ["third", "first"]
     assert settings["book.revision_rounds"]["min"] == 0
 
@@ -914,6 +950,21 @@ def test_settings_from_the_page_go_into_the_runs_config_only(web):
     assert options["settings"]["book.words_per_chapter"] == 1600
     status = web.client.get(f"/api/runs/{job.id}").json()
     assert status["settings"]["book.style.pov"] == "first"
+
+
+def test_high_reasoning_effort_is_offered_and_accepted(web):
+    """Qwen4 exposes low/high/xhigh/off. The page used to offer only low,
+    medium and xhigh, so 'high' could not be selected; 'medium' is Qwen3.8-only
+    and Qwen4's template rejects it with a 500."""
+    settings = {s["key"]: s for s in web.client.get("/api/config").json()["settings"]}
+    for key in ("llm.reasoning_effort", "agents.reviewer.reasoning_effort"):
+        assert "high" in settings[key]["choices"]
+        assert "medium" not in settings[key]["choices"]
+    start(web, settings={"llm.reasoning_effort": "high",
+                         "agents.reviewer.reasoning_effort": "high"})
+    config = _run_config(web.spawned[0][0])
+    assert config["llm"]["reasoning_effort"] == "high"
+    assert config["agents"]["reviewer"]["reasoning_effort"] == "high"
 
 
 def test_the_spelling_setting_is_off_or_british(web):
@@ -965,3 +1016,96 @@ def test_every_setting_is_a_known_config_key():
             assert parts[2] in STYLE_KEYS
         else:
             assert parts[1] in KNOWN_KEYS[parts[0]], key
+
+
+# ------------------------------------------------------------------ rework
+
+def test_a_rework_runs_once_in_the_books_own_directory(web):
+    run_id = start(web)
+    job = web.module._job(run_id)
+    job.pid = None
+    (job.directory / "state").mkdir()
+    response = web.client.post(f"/api/runs/{run_id}/rework", json={
+        "chapter": 2, "instruction": " rework scene 2 so it rains ",
+        "apply": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["result_file"] == "interim/rework_chapter_02.md"
+    request = json.loads((job.control / "rework.json").read_text())
+    assert request == {"instruction": "rework scene 2 so it rains",
+                       "text": None, "apply": False}
+    cmd = web.module._command(job, job.options, job.rework)
+    assert cmd[cmd.index("--rework") + 1] == "2"
+    assert cmd[cmd.index("--rework-request") + 1] == str(job.control / "rework.json")
+    # one-off: a later resume must carry the book on, not rework it again
+    assert "rework" not in job.options
+    assert "--rework" not in web.module._command(job, job.options)
+
+
+def test_a_rework_needs_a_written_book_and_a_free_writer(web, monkeypatch):
+    run_id = start(web)
+    job = web.module._job(run_id)
+    body = {"chapter": 1, "instruction": "x"}
+    monkeypatch.setattr(web.module, "_live_jobs", lambda: [])
+    assert web.client.post(f"/api/runs/{run_id}/rework",
+                           json=body).status_code == 409      # no state yet
+    (job.directory / "state").mkdir()
+    assert web.client.post(f"/api/runs/{run_id}/rework",
+                           json={**body, "instruction": "  "}).status_code == 400
+    assert web.client.post(f"/api/runs/{run_id}/rework",
+                           json={**body, "chapter": 0}).status_code == 422
+    monkeypatch.setattr(web.module, "_live_jobs", lambda: [job])
+    assert web.client.post(f"/api/runs/{run_id}/rework",
+                           json=body).status_code == 409      # one at a time
+
+
+def test_a_reworks_result_and_the_replaced_version_are_readable(web):
+    run_id = start(web)
+    directory = web.module._job(run_id).directory
+    (directory / "interim").mkdir()
+    for name in ("rework_chapter_02.md", "before_rework_chapter_02_1.md",
+                 "edited_chapter_02.md"):
+        (directory / "interim" / name).write_text("x")
+    paths = {f["path"] for f in web.module._files(directory)}
+    assert {"interim/rework_chapter_02.md",
+            "interim/before_rework_chapter_02_1.md"} <= paths
+    assert "interim/edited_chapter_02.md" not in paths
+
+
+def test_the_child_logs_why_the_pipeline_exited(tmp_path, monkeypatch, capsys):
+    # sys.exit("Error: ...") caught by the child used to leave run.log silent:
+    # a resume stopped with exit code 1 and no reason anywhere
+    import main as pipeline
+    from web import child
+
+    def refuse():
+        raise SystemExit("Error: the saved run is for a DIFFERENT seed.")
+
+    monkeypatch.setattr(pipeline, "main", refuse)
+    monkeypatch.setenv("BOOKWRITER_EXIT_FILE", str(tmp_path / "exit.json"))
+    assert child.main([]) == 1
+    assert "DIFFERENT seed" in capsys.readouterr().out
+    assert json.loads((tmp_path / "exit.json").read_text())["exit_code"] == 1
+
+
+def test_a_paused_book_stays_paused_after_a_rework(web):
+    run_id = start(web, stop_after=2)
+    job = web.module._job(run_id)
+    job.pid = None
+    (job.directory / "state").mkdir()
+    (job.control / "exit.json").write_text(json.dumps(
+        {"exit_code": web.module.PAUSED_EXIT, "finished": 5.0}))
+    assert web.module._state(job) == "paused"
+    response = web.client.post(f"/api/runs/{run_id}/rework",
+                               json={"chapter": 2, "instruction": "x"})
+    assert response.status_code == 200
+    # the rework child ends: exit.json now holds ITS code
+    (job.control / "exit.json").write_text(json.dumps(
+        {"exit_code": 0, "finished": 9.0}))
+    job.exit_code = None
+    status = web.client.get(f"/api/runs/{run_id}").json()
+    assert status["state"] == "paused"                 # the book's state
+    assert status["last_rework_exit_code"] == 0
+    # and from disk, after a server restart
+    web.module._jobs.clear()
+    reloaded = web.module._job(run_id)
+    assert web.module._state(reloaded) == "paused" and reloaded.rework_exit == 0

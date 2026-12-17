@@ -17,7 +17,7 @@ from pathlib import Path
 import requests
 import yaml
 
-from shared import config_schema
+from shared import config_schema, genre
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 
@@ -125,6 +125,11 @@ def load_config(path=None):
     if "model" not in llm_cfg and legacy.get("model"):
         llm_cfg["model"] = legacy["model"]
     apply_endpoint_overrides(_config, announce=True)
+    # a genre profile's book defaults go in before the built-in ones, so an
+    # option the user wrote wins over the profile and the profile over the
+    # built-in default
+    for message in genre.apply_defaults(_config):
+        print(f"[CONFIG] {message}")
 
     # every option the user left out takes its one documented default
     for section, defaults in config_schema.DEFAULTS.items():
@@ -186,7 +191,9 @@ AGENT_REASONING_DEFAULTS = {
     "researcher": "low",
     "verifier": "low",
     "extractor": "low",
-    "reviewer": "medium",
+    # low, not medium: Qwen4 templates reject medium, and low measured best
+    # (95% of planted errors vs 90% at medium)
+    "reviewer": "low",
     "knowledge": "low",     # measured: low found every case medium did, faster
 }
 
@@ -317,11 +324,19 @@ def reset_stats():
         _STATE["json_mode_broken"] = False
 
 
-def _record(agent, seconds, usage, prompt_chars):
+_COUNTERS = ("calls", "prompt_tokens", "completion_tokens", "seconds",
+             "unreported", "estimated_prompt_tokens",
+             "estimated_completion_tokens")
+
+
+def _record(agent, seconds, usage, prompt_chars, reply_chars=0):
+    """Count one call. A server that reports no usage (some proxies, older
+    Ollama) gets an estimate from the text length instead, kept apart from
+    the reported counts so the report can label it."""
     with _LOCK:
-        s = STATS.setdefault(agent, {"calls": 0, "prompt_tokens": 0,
-                                     "completion_tokens": 0, "seconds": 0.0,
-                                     "unreported": 0})
+        s = STATS.setdefault(agent, {k: 0 for k in _COUNTERS})
+        for key in _COUNTERS:
+            s.setdefault(key, 0)
         s["calls"] += 1
         s["seconds"] += seconds
         if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
@@ -333,15 +348,16 @@ def _record(agent, seconds, usage, prompt_chars):
                 _CHARS["tokens"] += prompt_tokens
         else:
             s["unreported"] += 1
+            per_token = _chars_per_token_locked()
+            s["estimated_prompt_tokens"] += round(prompt_chars / per_token)
+            s["estimated_completion_tokens"] += round(reply_chars / per_token)
 
 
 def stats_data(phases=None):
     """Per-agent and total LLM usage (and phase timings) as plain data."""
     with _LOCK:
         agents = {a: dict(v) for a, v in STATS.items()}
-    total = {k: sum(v[k] for v in agents.values())
-             for k in ("calls", "prompt_tokens", "completion_tokens",
-                       "seconds", "unreported")}
+    total = {k: sum(v.get(k, 0) for v in agents.values()) for k in _COUNTERS}
     return {"agents": agents, "total": total,
             "phases": [{"phase": n, "seconds": s} for n, s in phases or []]}
 
@@ -362,20 +378,36 @@ def stats_markdown(phases=None):
              "output tok/s |", "|---|---|---|---|---|---|"]
     lines += [row(a, v) for a, v in sorted(data["agents"].items())]
     lines.append(row("**total**", data["total"]))
-    if data["total"]["unreported"]:
-        lines += ["", f"{data['total']['unreported']} call(s) did not report "
-                      "token usage; their tokens are not counted."]
+    total = data["total"]
+    if total["unreported"]:
+        lines += ["", f"{total['unreported']} call(s) did not report token "
+                      "usage; they are not in the table. Estimated from the "
+                      f"text length: about {total['estimated_prompt_tokens']:,} "
+                      f"prompt and {total['estimated_completion_tokens']:,} "
+                      "output tokens."]
+        unreported = [(a, v) for a, v in sorted(data["agents"].items())
+                      if v.get("unreported") and v.get("seconds")]
+        rates = [f"{a} ~{v['estimated_completion_tokens'] / v['seconds']:.1f}"
+                 for a, v in unreported if v.get("estimated_completion_tokens")]
+        if rates:
+            lines.append("Estimated output tok/s: " + ", ".join(rates)
+                         + " (the time includes calls that did report usage).")
     if phases:
         lines += ["", "| phase | minutes |", "|---|---|"]
         lines += [f"| {n} | {s / 60:.1f} |" for n, s in phases]
     return "\n".join(lines) + "\n"
 
 
+def _chars_per_token_locked():
+    """_chars_per_token for a caller that already holds _LOCK."""
+    chars, tokens = _CHARS["chars"], _CHARS["tokens"]
+    return max(chars / tokens, 1.5) if tokens >= 500 else 3.5
+
+
 def _chars_per_token():
     """Observed characters per prompt token (3.5 until enough is known)."""
     with _LOCK:
-        chars, tokens = _CHARS["chars"], _CHARS["tokens"]
-    return max(chars / tokens, 1.5) if tokens >= 500 else 3.5
+        return _chars_per_token_locked()
 
 
 def _check_context(messages, agent, llm_cfg, agent_cfg=None):
@@ -494,13 +526,19 @@ def _request(messages, agent="writer", model=None, json_mode=False):
     if max_tokens:
         payload["max_tokens"] = int(max_tokens)
     payload.update(_sampling_params(llm_cfg, agent_cfg, agent, json_mode))
+    # A fixed sampling seed makes a run repeatable on servers that honour it
+    # (llama.cpp, vLLM, OpenAI's best effort). Sent only when configured, and
+    # to every agent, JSON ones included: repeatability is all or nothing.
+    seed = agent_cfg.get("seed", llm_cfg.get("seed"))
+    if seed is not None and seed != "":
+        payload["seed"] = int(seed)
     if (json_mode and llm_cfg.get("json_mode")
             and not _STATE["json_mode_broken"]):
         payload["response_format"] = {"type": "json_object"}
 
     # Chat-template controls for reasoning models (Qwen3.x etc.): the
     # template's built-in default is the highest effort, so set
-    # llm.reasoning_effort (low/medium/xhigh) to choose. See _template_kwargs
+    # llm.reasoning_effort (low/medium/high/xhigh) to choose. See _template_kwargs
     # for the per-agent defaults and overrides.
     chat_template_kwargs = _template_kwargs(llm_cfg, agent_cfg, agent)
     if chat_template_kwargs:
@@ -572,7 +610,8 @@ def _request(messages, agent="writer", model=None, json_mode=False):
                           "answer (the rest was thinking); retrying once "
                           "with thinking off.")
                     continue
-                _record(agent, time.time() - started, usage, prompt_chars)
+                _record(agent, time.time() - started, usage, prompt_chars,
+                        len(content))
                 return content.strip(), finish
             last_error = RuntimeError(
                 f"LLM endpoint returned HTTP {response.status_code}: "

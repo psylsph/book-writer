@@ -23,11 +23,12 @@ more), off.
 """
 
 import difflib
+import re
 import sys
 from pathlib import Path
 
 from agents.planner import extract_seed_outline
-from shared import prompts
+from shared import genre, prompts
 from shared.llm_client import AbortRun, generate_prose, generate_with_wait, \
     get_config
 from shared.llm_utils import (clean_llm_text, extract_json,
@@ -39,9 +40,30 @@ from shared.web_search import quote_in_text
 
 VERDICTS = ("too_long", "about_right", "too_short")
 # A scene in commercial fiction usually runs about 1,000-3,000 words. Far
-# above that per scene the chapters will be padded; far below, rushed.
+# above that per scene the chapters will be padded; far below, rushed. A genre
+# profile (book.genre_profile) moves the span; the limits scale with it.
 STRETCHED_WORDS_PER_SCENE = 4000
 CRAMPED_WORDS_PER_SCENE = 700
+
+
+def scene_limits():
+    """(cramped, stretched) words per scene: the built-in limits, or the same
+    ratios to a genre profile's scene span (a picture book's 100-500)."""
+    low, high = genre.scene_words()
+    if (low, high) == genre.DEFAULT_SCENE_WORDS:
+        return CRAMPED_WORDS_PER_SCENE, STRETCHED_WORDS_PER_SCENE
+    return (round(low * CRAMPED_WORDS_PER_SCENE / genre.DEFAULT_SCENE_WORDS[0]),
+            round(high * STRETCHED_WORDS_PER_SCENE / genre.DEFAULT_SCENE_WORDS[1]))
+
+
+def _genre_questions_block():
+    """The profile's must-ask questions, for the assessment prompt."""
+    asked = genre.questions()
+    if not asked:
+        return ""
+    return ("\n- Also ask each of these unless the brief or the author's answers "
+            "already settle it (word it to fit this brief): "
+            + " | ".join(q["question"] for q in asked))
 SEED_CHARS = 24000
 
 _input = input          # replaced in tests
@@ -136,7 +158,7 @@ def build_prompt(seed_text, size, questions, clarifications=()):
 REQUESTED SIZE: {_size_text(size)}
 
 Rules of thumb:
-- A scene in commercial fiction usually runs 1,000-3,000 words; a chapter holds one to three scenes.
+- {genre.scene_text()}.
 - Length must come from story material: distinct scenes, events, turning points, subplots and character arcs. Extra description, repetition and recap are padding.
 - A short story timespan is fine if it holds enough distinct events: judge the material, not the hours.
 
@@ -158,7 +180,7 @@ Return ONLY JSON:
 - "scenes": every distinct scene or event the brief describes or clearly implies, in story order. Do not split one event into several or invent any.
 - "verdict" is about the REQUESTED size: too_long = more words than the material supports (it would need padding); too_short = more material than fits (it would be rushed). With no requested size, judge your own recommendation (about_right).
 - "recommended": the size the material supports as the brief stands now.
-- "questions": at most {questions}; none if the brief settles everything. Ask only what changes the book's shape: missing scenes or subplots that could carry the length, an unclear ending, point of view, how much time the explicit or key scenes should take.
+- "questions": at most {questions}; none if the brief settles everything. Ask only what changes the book's shape: missing scenes or subplots that could carry the length, an unclear ending, point of view, how much time the explicit or key scenes should take.{_genre_questions_block()}
 
 {_clarification_block(clarifications)}Creative brief:
 {prompts.fence(seed_text[:SEED_CHARS], "brief")}
@@ -237,11 +259,22 @@ def parse_assessment(raw, seed_text, max_questions):
 
 
 def assess(seed_text, size, max_questions=5, clarifications=()):
-    """One assessment call. Raises on an unusable reply (and on an outage)."""
-    raw = generate_with_wait(
-        build_prompt(seed_text, size, max_questions, clarifications),
-        system=prompts.SEED_REVIEWER, agent="seed_reviewer", json_mode=True)
-    return parse_assessment(raw, seed_text, max_questions)
+    """One assessment, asked at most twice. Raises on a second unusable
+    reply (and on an outage). Measured: the review of an expanded mystery
+    seed ran past 10,000 tokens and was cut off mid-JSON, and the run went
+    on to plan without the review or the size check; such a runaway is
+    rarely repeated."""
+    prompt = build_prompt(seed_text, size, max_questions, clarifications)
+    for attempt in (1, 2):
+        raw = generate_with_wait(prompt, system=prompts.SEED_REVIEWER,
+                                 agent="seed_reviewer", json_mode=True)
+        try:
+            return parse_assessment(raw, seed_text, max_questions)
+        except Exception as e:
+            if attempt == 2:
+                raise
+            print(f"[SEED REVIEW] The review could not be read ({e}); asking "
+                  "once more.")
 
 
 # ------------------------------------------------------- sizes and arithmetic
@@ -293,14 +326,25 @@ def recommended_size(assessment, words_per_chapter):
         hi = min(hi, stated["chapters_max"])
     hi = max(hi, lo)
     rec = assessment["recommended"]
-    wpc = rec.get("words_per_chapter") or stated.get(
-        "words_per_chapter") or words_per_chapter
+    # The chapter length is the author's: the seed's, else book.words_per_chapter
+    # (a per-book setting included). The model only sizes the chapter count. A
+    # run started at 2,500 words a chapter was silently written at the 2,800
+    # the review preferred; now its suggestion is kept as a total length.
+    wpc = stated.get("words_per_chapter") or words_per_chapter
     span = stated.get("words_range")
     if span:
         # the author's own range wins over the model's taste (a run asked for
         # 1,500-1,700 words a chapter was recommended 2,000)
         wpc = min(max(wpc, span[0]), span[1])
     chapters = rec.get("chapters")
+    model_wpc = rec.get("words_per_chapter")
+    if chapters and model_wpc and model_wpc != wpc:
+        rescaled = max(1, round(chapters * model_wpc / wpc))
+        print(f"[SEED REVIEW] The review suggested {chapters} chapters of "
+              f"{model_wpc:,} words; keeping {wpc:,} words a chapter "
+              f"(book.words_per_chapter or the seed) and sizing the book to "
+              f"{rescaled} chapters instead.")
+        chapters = rescaled
     if not chapters:
         natural = assessment["natural_words"]
         mid = ((natural.get("low") or 0) + (natural.get("high") or 0)) / 2
@@ -323,12 +367,14 @@ def arithmetic(assessment, size):
         return ["No scene quotes could be found in the seed, so the size "
                 "could not be checked against the material."], None
     per_scene = total / len(found)
+    low, high = genre.scene_words()
+    cramped, stretched = scene_limits()
     lines.append(f"The seed supplies {len(found)} distinct scenes/events. At "
                  f"{total:,} words that is about {per_scene:,.0f} words per "
-                 "scene (a scene usually runs 1,000-3,000).")
-    if per_scene > STRETCHED_WORDS_PER_SCENE:
+                 f"scene (a scene usually runs {low:,}-{high:,}).")
+    if per_scene > stretched:
         flag = "stretched"
-    elif per_scene < CRAMPED_WORDS_PER_SCENE:
+    elif per_scene < cramped:
         flag = "cramped"
     if size["chapters"] > len(found) * 1.5:
         lines.append(f"{size['chapters']} chapters for {len(found)} scenes: "
@@ -382,6 +428,15 @@ def report(assessment, requested, recommended, notes, flag):
         lines += [f"{i}. {s['what']}" + ("" if s["found"] else
                                          " *(quote not found in the seed)*")
                   for i, s in enumerate(assessment["scenes"], 1)]
+        lines.append("")
+    if assessment["questions"]:
+        # listed here too, so whoever reads the report (an agent over MCP,
+        # the web page) sees what answering would be about before choosing
+        lines += ["## Questions (choose 'answer' to reply)", ""]
+        lines += [f"{i}. {q['question']}"
+                  + (f" (if unanswered: {q['default']})" if q.get("default")
+                     else "")
+                  for i, q in enumerate(assessment["questions"], 1)]
         lines.append("")
     return "\n".join(lines)
 
@@ -675,6 +730,16 @@ def show_changes(before, after, rounds):
             + "\n".join(changes))
 
 
+# A round whose re-review recommends fewer than this share of the chapters the
+# unexpanded seed was given has narrowed the book, not filled it in.
+SHRINK_LIMIT = 0.75
+
+
+def shrank(baseline, size):
+    """True when `size` chapters is a real cut from `baseline`."""
+    return bool(baseline and size and size < baseline * SHRINK_LIMIT)
+
+
 def save_master(original, seed, pending, rounds):
     """Save the expanded seed as the run's master seed: in the state store
     (what a restart uses; raises StateWriteError) and as seed.md beside the
@@ -685,6 +750,108 @@ def save_master(original, seed, pending, rounds):
         atomic_write_text(master_path(), seed)
     except OSError as e:
         print(f"[SEED REVIEW] Could not write {master_path()}: {e}")
+
+
+_CHAPTER_REF = re.compile(r"\bchapters?\s+(\d{1,3})\b", re.I)
+
+
+def _unsupported(question, seed):
+    """Why the suggestion's default rests on story material the seed does not
+    contain, or None. Questions carry no quote to verify, so this is checked
+    in code: a default that pins an event to a chapter the seed's own outline
+    lacks ("a defect discovered at chapter 9") is an invention that the
+    planner then treats as fixed. (New names are not refused: filling in a
+    cast the seed leaves open is what the expansion is for.)"""
+    if not seed:
+        return None
+    default = str(question.get("default") or "")
+    stated = {int(m) for m in _CHAPTER_REF.findall(seed)}
+    pinned = sorted({int(m) for m in _CHAPTER_REF.findall(default)} - stated)
+    if pinned:
+        return (f"it places an event in chapter {pinned[0]}, which the seed "
+                "does not describe")
+    return None
+
+_CHAPTER_CLAIM = re.compile(r"\b(\d{1,3})\s*(?:-|–|to\s*)?\d{0,3}\s*chapters?\b")
+_CHAPTER_WORDS_CLAIM = re.compile(
+    r"\b(\d[\d,]{2,})\s*(?:-\s*\d[\d,]{2,}\s*)?words?\s+per\s+chapter\b")
+
+
+def _size_claims(text):
+    """Chapter and per-chapter word counts a suggestion states (may be empty)."""
+    low = str(text).lower()
+    return ([int(m) for m in _CHAPTER_CLAIM.findall(low)],
+            [int(m.replace(",", "")) for m in _CHAPTER_WORDS_CLAIM.findall(low)])
+
+
+_NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "single": 1, "two": 2, "three": 3,
+                 "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                 "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+_SPAN = re.compile(
+    r"\b(\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")\s+(?:single\s+)?"
+    r"(hour|day|night|week|fortnight|month|season|year)s?\b")
+# Wording that makes a duration the story's whole scope, not a moment in it
+# ("two days later" is pacing; "confined to a single day" is scope).
+_SCOPE = re.compile(r"\b(confined to|takes? place|spans?|spanning|over the "
+                    r"course of|the whole (?:story|book)|the entire "
+                    r"(?:story|book)|timespan|time span|time frame|timeframe)\b")
+
+
+def _spans(text):
+    """{(count, unit)} for every duration a text states ("eight weeks" ->
+    (8, "week"); "a single day" -> (1, "day"))."""
+    found = set()
+    for count, unit in _SPAN.findall(str(text).lower()):
+        n = int(count) if count.isdigit() else _NUMBER_WORDS[count]
+        found.add((n, unit))
+    return found
+
+
+def _contradicts_timespan(text, seed):
+    """The suggestion fixes the story's span at one the author's seed does not
+    state (the seed said "eight weeks"; auto mode built in "the pair is
+    confined to a single day", and five chapters restaged that day)."""
+    if not seed or not _SCOPE.search(str(text).lower()):
+        return None
+    stated, claimed = _spans(seed), _spans(text)
+    if stated and claimed and not stated & claimed:
+        span = ", ".join(f"{n} {u}{'s' if n != 1 else ''}"
+                         for n, u in sorted(stated))
+        return f"it changes the timespan the seed states ({span})"
+    return None
+
+
+def _auto_allowed(question, assessment, chapters_asked, seed=""):
+    """Whether auto mode may build this suggestion into the seed.
+
+    Auto mode has nobody reading it, so an invention becomes canon: a run
+    folded "Requested: 8 chapters x 2,000 words" and a "defect at chapter 9"
+    into the seed as binding constraints, and the writer repeated one day
+    across five chapters. A suggestion is refused when it rests on material
+    the seed does not contain (see _unsupported), when it changes the
+    seed's timespan, or when it fixes a size the seed never stated.
+    """
+    text = " ".join(str(question.get(k) or "") for k in
+                    ("question", "why", "default"))
+    invented = _unsupported(question, seed)
+    if invented:
+        return False, invented
+    span = _contradicts_timespan(text, seed)
+    if span:
+        return False, span
+    stated = assessment.get("stated") or {}
+    seed_states_size = bool(stated.get("chapters_min") or stated.get("chapters_max")
+                            or stated.get("words_per_chapter")
+                            or stated.get("total_words"))
+    if seed_states_size:
+        return True, ""
+    chapters, per_chapter = _size_claims(text)
+    if chapters and all(c != chapters_asked for c in chapters):
+        return False, (f"it invents a size (this run has "
+                       f"{chapters_asked or 'no fixed number of'} chapters)")
+    if per_chapter:
+        return False, "it invents a words-per-chapter length"
+    return True, ""
 
 
 def _round_menu(assessment, flag):
@@ -766,6 +933,12 @@ def run_seed_review(seed_text, num_chapters=None, original=None,
                                 "clarifications": result["clarifications"]})
         return result
     max_q = int(book["seed_questions"]) if how in ("ask", "auto") else 0
+    hinted = None if genre.profile_name() else genre.suggest(seed_text)
+    if hinted:
+        print(f"[SEED REVIEW] The brief reads like "
+              f"{genre.profiles()[hinted]['label'].lower()}: setting "
+              f"book.genre_profile: {hinted} adds that genre's conventions to "
+              "the review, the writer and the reviewer.")
     print("[SEED REVIEW] Checking that the seed can carry the book's length...")
 
     def checked(seed, pending):
@@ -777,6 +950,11 @@ def run_seed_review(seed_text, num_chapters=None, original=None,
         known = ({"words_per_chapter": chapter_words_target(span)}
                  if span else {})
         hint = requested_size(num_chapters, outline, known, wpc)
+        # The genre profile's questions ride in the prompt ("ask unless the
+        # brief settles it"). Measured: adding them in code as well, on a
+        # mystery brief that names the culprit, the red herrings and an
+        # off-page death, re-asked all three on top of the model's sharper
+        # follow-ups. The model's judgement of "settled" was the right one.
         a = assess(seed, hint, max_q, pending)
         if span:
             a["stated"].update(known, words_range=span)
@@ -789,6 +967,8 @@ def run_seed_review(seed_text, num_chapters=None, original=None,
     rounds = 0
     _INPUT["closed"] = False
     assessment = None
+    baseline = None         # auto: the chapter count before any expansion
+    previous = None         # auto: the last round that kept the plan's size
     while True:
         try:
             assessment, requested, recommended, notes, flag = checked(
@@ -800,6 +980,23 @@ def run_seed_review(seed_text, num_chapters=None, original=None,
                   "as before.")
             result.update(seed=seed, clarifications=pending)
             return result
+        if how == "auto" and not requested:
+            size = (recommended or {}).get("chapters")
+            if baseline is None:
+                baseline = size
+            elif shrank(baseline, size) and previous:
+                # The expansion narrowed the book: a run went from 14 planned
+                # chapters to 5 that all restaged one day. Undo the round
+                # (its text stays in interim/seed_round_NN.md) and stop.
+                print(f"[SEED REVIEW] auto: round {rounds} shrank the book "
+                      f"from {baseline} to {size} chapters; undoing it and "
+                      "stopping. The previous seed stands.")
+                (seed, pending, assessment, requested, recommended, notes,
+                 flag) = previous
+                save_master(original, seed, pending, rounds)
+                break
+            previous = (seed, pending, assessment, requested, recommended,
+                        notes, flag)
         text = report(assessment, requested, recommended, notes, flag)
         print("\n" + text)
         save_interim("seed_review.md", text + (
@@ -815,9 +1012,18 @@ def run_seed_review(seed_text, num_chapters=None, original=None,
                 print("[SEED REVIEW] auto: no questions left; the seed stands "
                       "as it is.")
                 break
-            answers = [{"question": q["question"], "answer": q["default"],
-                        "answered": False}
-                       for q in assessment["questions"] if q.get("default")]
+            settled = num_chapters or (requested or {}).get("chapters")
+            answers = []
+            for q in assessment["questions"]:
+                if not q.get("default"):
+                    continue
+                allowed, why = _auto_allowed(q, assessment, settled, original)
+                if not allowed:
+                    print(f"[SEED REVIEW] auto: dropped a suggestion, {why}: "
+                          f"\"{q['question'][:120]}\"")
+                    continue
+                answers.append({"question": q["question"],
+                                "answer": q["default"], "answered": False})
             if not answers:
                 print("[SEED REVIEW] auto: the remaining questions have no "
                       "suggested answer; the seed stands as it is.")

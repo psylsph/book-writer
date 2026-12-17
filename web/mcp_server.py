@@ -26,6 +26,8 @@ import json
 import sys
 from pathlib import Path
 
+from shared import genre, webanswer
+
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "multi-agent-book-writer"
 SERVER_VERSION = "0.1.0"
@@ -34,12 +36,20 @@ MAX_CHARS = 40000           # read_file's default slice (a chapter is ~10-60k)
 
 INSTRUCTIONS = """\
 Writes whole books from a seed prompt with a local multi-agent pipeline
-(seed review -> story bible -> outline -> research -> drafts -> edit). A book
+(seed review -> story bible -> outline -> research -> drafts -> edit). To
+write a seed with a user, get_seed_template gives the format and the questions
+to ask; check_seed shows what the writer will read from it. A book
 takes minutes to hours, so tools return at once: start_book gives a run id,
 then poll book_status (chapter counts, ETA) or read_log. While the seed review
 runs in 'ask' mode it waits for answers: check get_question and reply with
 answer_question (unanswered questions time out after ~15 minutes and the seed
-is kept as written). Only one book is written at a time. Read the results
+is kept as written). To check each chapter before the next is written, pass
+stop_after=N: the run pauses (state 'paused') once chapters 1..N are done;
+read them, then resume_book with stop_after=N+1. To change a written chapter,
+rework_chapter takes an instruction ("rework scene 2 so ..."). A genre profile
+(settings {"book.genre_profile": "romance"}, see get_config) tunes the seed
+review, writer and reviewer to a genre. Only one book
+is written at a time. Read the results
 with read_file using a path from book_status's `files` list. Runs are shared
 with the book writer's web GUI and keep going if this server exits."""
 
@@ -56,13 +66,28 @@ def _web():
 
 
 def _call(fn, *args, **kwargs):
-    """Run a web-layer function, turning its HTTP errors into tool errors."""
+    """Run a web-layer function, turning its HTTP errors into tool errors.
+
+    A structured error body ({"error": ..., "current_id": ...}) is meant for an
+    agent to act on, so it becomes a sentence that names the id to use rather
+    than a JSON blob or a dead end.
+    """
     from fastapi import HTTPException
     from pydantic import ValidationError
     try:
         return fn(*args, **kwargs)
     except HTTPException as e:
-        raise ToolError(str(e.detail)) from None
+        detail = e.detail
+        if isinstance(detail, dict):
+            message = str(detail.get("error") or "the request was rejected")
+            if detail.get("current_id"):
+                message += (f" (status {e.status_code}); the pending question "
+                            f"id is {detail['current_id']} — answer that one")
+            else:
+                message += (f" (status {e.status_code}); there is no pending "
+                            f"question to answer")
+            raise ToolError(message) from None
+        raise ToolError(str(detail)) from None
     except ValidationError as e:
         raise ToolError(f"invalid arguments: {e}") from None
 
@@ -104,7 +129,7 @@ def tool_start_book(args):
     if not isinstance(seed, str) or not seed.strip():
         raise ToolError("'seed' is required: the book's seed prompt (markdown)")
     fields = {k: args[k] for k in ("chapters", "model", "plan_only",
-                                   "seed_review", "settings")
+                                   "seed_review", "settings", "stop_after")
               if args.get(k) is not None}
     if fields.get("seed_review") not in (None, "ask", "warn", "auto", "off"):
         raise ToolError("'seed_review' must be ask, warn, auto or off")
@@ -117,7 +142,9 @@ def tool_start_book(args):
 
 def tool_resume_book(args):
     web = _web()
-    request = _call(web.RunRequest, resume=_run_id(args))
+    request = _call(web.RunRequest, resume=_run_id(args),
+                    stop_after=args.get("stop_after"),
+                    write_book=bool(args.get("write_book")))
     with web._start_lock:
         return _call(web._start, request)
 
@@ -165,8 +192,20 @@ def tool_answer_question(args):
         answer = args.get("answer", "")
         if not isinstance(answer, str):
             raise ToolError("'answer' must be a string")
-    request = _call(web.AnswerRequest, id=qid, answer=answer)
-    return _call(web.api_answer, _run_id(args), request)
+    web = _web()
+    job = _call(web._job, _run_id(args))
+    if not job.running:
+        raise ToolError("that run is not running; resume it first")
+    status, payload = webanswer.answer(job.control / "ask", qid, answer)
+    if status >= 400:
+        message = str(payload.get("error") or "the answer was refused")
+        if payload.get("current_id"):
+            message += (f" (status {status}); the pending question id is "
+                        f"{payload['current_id']} — answer that one")
+        else:
+            message += f" (status {status}); there is no pending question"
+        raise ToolError(message)
+    return payload
 
 
 def tool_stop_book(args):
@@ -199,6 +238,143 @@ def tool_read_file(args):
     return {"path": path, "absolute_path": str(target), "text": part,
             "offset": offset, "total_chars": len(text),
             "next_offset": end if end < len(text) else None}
+
+
+def tool_rework_chapter(args):
+    web = _web()
+    run_id = _run_id(args)
+    instruction = args.get("instruction")
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ToolError("'instruction' is required: what to change, e.g. "
+                        "'rework scene 2 so Kirsty finds the letter herself'")
+    text = args.get("text")
+    if text is not None and not isinstance(text, str):
+        raise ToolError("'text' must be a string (the chapter to rework)")
+    request = _call(web.ReworkRequest, chapter=_int(args, "chapter", None, low=1),
+                    instruction=instruction, text=text,
+                    apply=bool(args.get("apply", True)))
+    with web._start_lock:
+        started = _call(web._start_rework, run_id, request)
+    return {**started, "next": "poll book_status until the state is no longer "
+                               "'running' (read_log shows what it did), then "
+                               "read_file result_file. If the book was not "
+                               "finished, resume_book carries it on"}
+
+
+SEED_TEMPLATE = Path(__file__).with_name("seed_template.md")
+
+# What to ask the author, section by section. The seed is theirs: these are
+# prompts for an interview, not answers for the agent to invent.
+SEED_INTERVIEW = [
+    ("Title", "What is the book called (a working title is fine)?"),
+    ("Premise", "What is the story about: who wants what, what stands in the "
+                "way, what is at stake, and how should it end?"),
+    ("Characters", "Who are the main characters? For each: name, age, role "
+                   "(protagonist, love interest, antagonist...), what they want, "
+                   "what they fear, how they talk and behave."),
+    ("World", "Where and when is it set? Which places do scenes happen in?"),
+    ("Tone & Style", "Genre and audience (who reads it, what age), whose point "
+                     "of view (first or third person, "
+                     "alternating?), tense, British or American English, how "
+                     "dark or funny, heat level and how intimate scenes are "
+                     "handled, books it should feel like."),
+    ("Constraints", "What must always (or never) be true? Content limits, "
+                    "timeline, facts that must not change."),
+    ("Outline", "Do you have a chapter plan? If so, what happens in each "
+                "chapter. If not, leave this section out and the planner "
+                "writes one."),
+    ("Length", "How many chapters, and about how many words each?"),
+]
+
+SEED_RULES = [
+    "Ask the author; do not invent what they have not said. Leave a section "
+    "out rather than filling it with guesses: the seed review asks about gaps.",
+    "Characters: one bullet each, the name in bold: '- **Name** - role. "
+    "details'. A character without a bold name is not read verbatim.",
+    "Constraints: one checkable rule per bullet. They are given to every "
+    "writer and editor prompt word for word.",
+    "Outline: the heading must be exactly '## Outline'; one line per chapter, "
+    "'- Chapter N: Title - summary' (wrapped lines continue the summary). "
+    "It is used as written and fixes the chapter count.",
+    "Length: state the chapter count and the words per chapter in separate "
+    "sentences ('Eight chapters. About 2,000 words per chapter.').",
+    "Any other '## Heading' is kept verbatim as an author note.",
+    "Call check_seed on the result and fix what it reports before start_book.",
+    "Genre: if the book is one of " + ", ".join(genre.names()) + ", ask the "
+    "author whether to use that genre profile and pass it to start_book as "
+    "settings {\"book.genre_profile\": NAME}: it adds the genre's questions to "
+    "the seed review and its conventions to the writer and reviewer. "
+    "check_seed suggests one from the seed's own words.",
+]
+
+
+def tool_get_seed_template(args):
+    return {"template": SEED_TEMPLATE.read_text(encoding="utf-8"),
+            "interview": [{"section": s, "ask": q} for s, q in SEED_INTERVIEW],
+            "rules": SEED_RULES}
+
+
+def tool_check_seed(args):
+    """What the pipeline will read from a seed, parsed the way the pipeline
+    parses it (no LLM), with the mistakes that silently lose material."""
+    from agents.planner import extract_seed_outline
+    from shared.llm_utils import (KNOWN_SECTIONS, extract_seed_characters,
+                                  extract_seed_extras, split_sections,
+                                  stated_chapter_words)
+    seed = args.get("seed")
+    if not isinstance(seed, str) or not seed.strip():
+        raise ToolError("'seed' is required: the seed text (markdown)")
+    sections = split_sections(seed)
+    title = next((t for t, _ in sections
+                  if seed.lstrip().startswith("# ") and t), None)
+    headings = [t for t, _ in sections]
+    characters = extract_seed_characters(seed)
+    constraints, notes = extract_seed_extras(seed)
+    outline = extract_seed_outline(seed)
+    lengths = stated_chapter_words(seed)
+    problems = []
+    if not seed.lstrip().startswith("# "):
+        problems.append("no '# Title' line first: the model will title the book")
+    lower = [h.lower() for h in headings]
+    char_body = next((b for t, b in sections if "character" in t.lower()), "")
+    if char_body and not characters:
+        problems.append("the Characters section has no '- **Name** - ...' "
+                        "bullets: no character is read verbatim (put each "
+                        "name in bold)")
+    elif char_body:
+        bullets = sum(1 for line in char_body.splitlines()
+                      if line.strip().startswith(("-", "*")) and
+                      not line.strip().startswith("**"))
+        if bullets > len(characters):
+            problems.append(f"{bullets - len(characters)} character bullet(s) "
+                            "have no bold name and are not read verbatim")
+    if any("constraint" in h for h in lower) and not constraints:
+        problems.append("the Constraints section has no bullets: no rule is read")
+    if any("outline" in h for h in lower) and not outline:
+        problems.append("an outline heading was found but no chapters were "
+                        "read: use '## Outline' and '- Chapter N: Title - "
+                        "summary' lines")
+    if len(lengths) > 1:
+        problems.append("more than one per-chapter length is stated: "
+                        + ", ".join(f"{lo}-{hi}" if lo != hi else str(lo)
+                                    for lo, hi in lengths))
+    return {
+        "title": title,
+        "sections": headings,
+        "characters": [c["name"] for c in characters],
+        "constraints": constraints,
+        "author_note_sections": [t for t in headings[1:]
+                                 if not any(k in t.lower() for k in KNOWN_SECTIONS)],
+        "outline": [{"number": c["number"], "title": c["title"]} for c in outline],
+        "words_per_chapter": ([lo if lo == hi else [lo, hi]
+                               for lo, hi in lengths] or None),
+        "has_notes": bool(notes),
+        # a genre the brief's own words point at; start_book can set it as
+        # settings {"book.genre_profile": ...} (the author's call, not ours)
+        "genre_profile_suggestion": genre.suggest(seed),
+        "problems": problems,
+        "ok": not problems,
+    }
 
 
 def tool_make_epub(args):
@@ -248,12 +424,31 @@ TOOLS = {
                                     "skip. Default: the config's"},
                     "settings": {"type": "object", "description":
                                  "per-book overrides, dotted keys from get_config's "
-                                 "`settings`, e.g. {\"book.words_per_chapter\": 3000}"}},
+                                 "`settings`, e.g. {\"book.words_per_chapter\": 3000}"},
+                    "stop_after": {"type": "integer", "minimum": 1, "description":
+                                   "pause once chapters 1..N are finished (drafted "
+                                   "and edited); book_status then says 'paused'. "
+                                   "resume_book with a higher stop_after checks the "
+                                   "next stretch; without it, writes to the end"}},
                    ["seed"]),
     "resume_book": (tool_resume_book,
                     "Continue a stopped, interrupted or plan-only run from its last "
-                    "saved step, with the settings it was started with.",
-                    _ID, ["id"]),
+                    "saved step, with the settings it was started with. Pass "
+                    "write_book to carry a plan-only run on into the chapters "
+                    "(the outline has been read and signed off), and stop_after "
+                    "to pause again at that chapter; omit both to write to the "
+                    "end.",
+                    {**_ID,
+                     "write_book": {"type": "boolean", "description":
+                                    "for a run stopped after the outline by "
+                                    "plan_only: write the chapters from the saved "
+                                    "plan instead of stopping at the same "
+                                    "checkpoint again"},
+                     "stop_after": {"type": "integer", "minimum": 1, "description":
+                                   "pause once chapters 1..N are finished (drafted "
+                                   "and edited); book_status then says 'paused'. "
+                                   "resume_book with a higher stop_after checks the "
+                                   "next stretch; without it, writes to the end"}}, ["id"]),
     "book_status": (tool_book_status,
                     "A run's state, exit code, elapsed seconds, per-chapter progress "
                     "(researched / drafted / edited), ETA and readable `files`.",
@@ -298,6 +493,47 @@ TOOLS = {
                    "max_chars": {"type": "integer", "minimum": 1,
                                  "description": f"default {MAX_CHARS}"}},
                   ["id", "path"]),
+    "get_seed_template": (tool_get_seed_template,
+                          "A blank seed in the format the writer reads, the "
+                          "questions to ask the author to fill it in (one per "
+                          "section), and the format rules. Interview the user, "
+                          "write the seed from their answers, check it with "
+                          "check_seed, then start_book.",
+                          {}, []),
+    "check_seed": (tool_check_seed,
+                   "Parse a seed the way the writer will (no LLM): the title, "
+                   "sections, characters, constraints and outline chapters it "
+                   "reads, the per-chapter length it found, and `problems` "
+                   "that would silently lose material (a character without a "
+                   "bold name, an outline that does not parse). Fix those "
+                   "before start_book.",
+                   {"seed": {"type": "string", "description": "the seed (markdown)"}},
+                   ["seed"]),
+    "rework_chapter": (tool_rework_chapter,
+                       "Rework one chapter of a book as instructed, e.g. 'rewrite "
+                       "scene 2 so the argument happens in the car' or 'make the "
+                       "ending less final'. The model changes what the instruction "
+                       "needs and copies the rest, keeping the chapter consistent "
+                       "with the story bible and the chapters either side. Runs in "
+                       "the background (one job at a time, like a book): poll "
+                       "book_status, then read_file the returned result_file. The "
+                       "replaced version is kept (interim/before_rework_*). Only a "
+                       "reply that lost most of the chapter or garbled it is refused.",
+                       {**_ID,
+                        "chapter": {"type": "integer", "minimum": 1},
+                        "instruction": {"type": "string", "description":
+                                        "what to change, as specific as you like "
+                                        "(which scene, what should happen, why)"},
+                        "text": {"type": "string", "description":
+                                 "the chapter text to rework (body or with its "
+                                 "heading); default: the chapter as the run has "
+                                 "it. Use it to rework your own edited version"},
+                        "apply": {"type": "boolean", "description":
+                                  "default true: replace the chapter in the book "
+                                  "(chapters/, the assembled book, and the story "
+                                  "facts later chapters build on). false: preview "
+                                  "only, the result is just saved to result_file"}},
+                       ["id", "chapter", "instruction"]),
     "make_epub": (tool_make_epub,
                   "Build an EPUB of the run's chapters (no LLM) and return its path.",
                   _ID, ["id"]),

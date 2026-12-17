@@ -39,6 +39,11 @@ ENV_TIMEOUT = "BOOKWRITER_ASK_TIMEOUT"
 DEFAULT_TIMEOUT = 900.0     # a review can sit unanswered for a while
 QUESTION = "question.json"
 ANSWER = "answer.json"
+# The last answer the child consumed. answer.json is deleted as soon as it is
+# read, so without this record a caller that re-sends an answer -- an agent
+# retrying a timed-out request -- cannot be told apart from a caller using a
+# stale id. One record is enough: only the newest question is ever on screen.
+ANSWERED = "answered.json"
 
 
 def question_path(directory):
@@ -47,6 +52,20 @@ def question_path(directory):
 
 def answer_path(directory):
     return Path(directory) / ANSWER
+
+
+def answered_path(directory):
+    return Path(directory) / ANSWERED
+
+
+def read_answered(directory):
+    """The last answer consumed, or None.
+
+    Used to answer a caller that re-sends it (a retry that arrives after the
+    child read it) differently from a caller whose id belongs to nothing.
+    """
+    record = _read_json(answered_path(directory))
+    return record if isinstance(record, dict) else None
 
 
 def _write_json(path, data):
@@ -114,6 +133,14 @@ def read_answer(directory, qid):
         except OSError:
             pass
         return None
+    # Remember it before deleting: a caller that re-sends this answer (a retry
+    # that arrives after we read it) must be told "done", not "unknown".
+    text = str(record.get("answer", ""))
+    try:
+        _write_json(answered_path(directory), {"id": qid, "answer": text,
+                                               "at": time.time()})
+    except OSError:
+        pass    # only a retry's "duplicate" reply depends on it; never the run
     try:
         answer_path(directory).unlink()
     except OSError:
@@ -125,6 +152,43 @@ def read_answer(directory, qid):
         except OSError:
             pass
     return str(record.get("answer", ""))
+
+
+def answer(directory, qid, answer):
+    """Answer the pending question, returning (status, payload).
+
+    Shared by the HTTP route and the MCP tool so both tell a caller the same
+    three cases apart: written (200), a retry of an answer already consumed
+    (200 with duplicate: true), and an id that belongs to nothing (404, naming
+    the id that does, so a caller can correct itself in one round trip). A
+    different answer to the same id is a conflict (409).
+    """
+    question = read_question(directory)
+    current = (question or {}).get("id")
+    if current and current == qid:
+        write_answer(directory, qid, answer)
+        return 200, {"id": qid, "answered": True}
+    used = read_answered(directory)
+    if used and used.get("id") == qid:
+        if str(used.get("answer", "")) == str(answer):
+            return 200, {"id": qid, "answered": True, "duplicate": True}
+        return 409, {"error": "that question has already been answered, with a "
+                              "different answer",
+                     "current_id": current,
+                     "answer_given": used.get("answer", "")}
+    return 404, {"error": "no such pending question" if current
+                          else "there is no pending question",
+                 "current_id": current}
+
+
+def read_answer_pending(directory, qid):
+    """True when an answer for `qid` is waiting, unread, in answer.json.
+
+    The page polls the question while a child is still polling for the answer:
+    telling it the answer is already in tells it not to send another.
+    """
+    record = _read_json(answer_path(directory))
+    return bool(record) and record.get("id") == qid
 
 
 def ask(prompt, default="", directory=None, timeout=None, poll=0.25,

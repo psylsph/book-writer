@@ -51,7 +51,7 @@ def test_the_built_in_defaults_lower_only_three_stages(tmp_path, sent):
     assert got == {"architect": "xhigh", "planner": "xhigh",
                    "writer": "xhigh", "editor": "xhigh",
                    "researcher": "low", "verifier": "low",
-                   "extractor": "low", "reviewer": "medium"}
+                   "extractor": "low", "reviewer": "low"}
 
 
 def test_a_per_agent_value_beats_the_default_and_the_global(tmp_path, sent):

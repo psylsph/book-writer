@@ -25,7 +25,9 @@ STATE_JSON = json.dumps({"summary": "It happened.", "time": "day",
 def _config(tmp_path, extra=""):
     path = tmp_path / "config.yaml"
     path.write_text(f'output:\n  directory: "{tmp_path / "out"}"\n'
-                    f"book:\n  words_per_chapter: 100\n{extra}"
+                    f"book:\n  words_per_chapter: 100\n"
+                    "  plan_critique: false\n"
+                    f"{extra}"
                     "agents:\n  reviewer:\n    enabled: false\n")
     load_config(path)
     reset_story()
@@ -67,6 +69,15 @@ def test_planner_has_a_system_prompt(tmp_path, monkeypatch):
     planner._plan_with_llm(BIBLE, 1)
     planner.suggest_chapter_count("seed", BIBLE)
     assert [c["system"] for c in rec.calls] == [prompts.PLANNER] * 2
+
+
+def test_render_bible_gives_each_character_a_voice_line():
+    from shared.llm_utils import render_bible
+    text = render_bible({"characters": [
+        {"name": "Aria", "description": "a surveyor",
+         "voice": '"The tide turns at four."'}]})
+    assert 'never quote it): "The tide turns at four."' in text
+    assert "a surveyor" in text
 
 
 def test_researcher_gets_the_bible_in_the_system_prompt(tmp_path, monkeypatch):
@@ -137,8 +148,10 @@ def test_editor_revise_and_polish_have_system_prompts(tmp_path, monkeypatch):
     monkeypatch.setattr(editor, "generate_prose", rec)
     editor.run_editor()
     revise = next(c for c in rec.calls if "You are revising" in c["prompt"])
-    polish = next(c for c in rec.calls if "You are revising" not in c["prompt"])
+    edits = next(c for c in rec.calls if "You are correcting" in c["prompt"])
+    polish = next(c for c in rec.calls if "Copy-edit" in c["prompt"])
     assert revise["system"].startswith(prompts.REVISER)
+    assert edits["system"] == revise["system"]
     assert polish["system"].startswith(prompts.POLISHER)
     assert "Aria Vance" in revise["system"]
     assert "STORY BIBLE REFERENCE" not in polish["prompt"]

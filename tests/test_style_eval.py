@@ -76,11 +76,13 @@ def test_lore_recall_counts_planted_facts():
 def test_summarise_reports_the_expected_rates():
     results = [
         {"words": 100, "refusals": 0, "target_ratio": 1.0,
-         "stock_per_1k": 1.0, "hedge_per_1k": 2.0, "loop": 0.01,
+         "stock_per_1k": 1.0, "slop_per_1k": 2.0, "staccato_per_1k": 1.0,
+         "hedge_per_1k": 2.0, "loop": 0.01,
          "d2": 0.9, "d3": 0.95, "sentence_cv": 0.4,
          "explicit_per_1k": 3.0, "lore_recall": 4},
         {"words": 100, "refusals": 2, "target_ratio": 0.6,
-         "stock_per_1k": 3.0, "hedge_per_1k": 4.0, "loop": 0.03,
+         "stock_per_1k": 3.0, "slop_per_1k": 4.0, "staccato_per_1k": 3.0,
+         "hedge_per_1k": 4.0, "loop": 0.03,
          "d2": 0.7, "d3": 0.8, "sentence_cv": 0.2,
          "explicit_per_1k": 1.0, "lore_recall": 2},
     ]
@@ -89,6 +91,8 @@ def test_summarise_reports_the_expected_rates():
     assert summary["refusal_rate"] == 0.5
     assert summary["within_20pct"] == 0.5
     assert summary["mean_stock"] == 2.0
+    assert summary["mean_slop"] == 3.0
+    assert summary["mean_staccato"] == 2.0
     assert summary["mean_lore_recall"] == 3.0
 
 
@@ -106,3 +110,32 @@ def test_every_prompt_has_a_target_and_tags():
         assert prompt["target"] > 0
         assert prompt["tags"], prompt["id"]
         assert prompt["text"].strip()
+
+
+def test_mean_cis_are_reported_for_the_headline_metrics():
+    results = [
+        {"words": 100, "stock_per_1k": 1.0, "slop_per_1k": 2.0,
+         "staccato_per_1k": 1.0, "hedge_per_1k": 2.0, "sentence_cv": 0.4,
+         "lore_recall": 4},
+        {"words": 100, "stock_per_1k": 3.0, "slop_per_1k": 4.0,
+         "staccato_per_1k": 3.0, "hedge_per_1k": 4.0, "sentence_cv": 0.2,
+         "lore_recall": 2},
+    ]
+    ci = style_eval.mean_cis(results)
+    assert set(style_eval.CI_METRICS) <= set(ci)
+    low, high = ci["mean_slop"].split("-")
+    assert float(low) <= float(high)
+
+
+def test_ci_rows_keep_the_runs_apart(capsys):
+    """Regression: two 9-character intervals filled the label column exactly
+    and printed as '0.00-0.000.00-0.56'."""
+    runs = [
+        {"label": "aaa", "summary": {"n": 1},
+         "ci": {"mean_stock": "0.00-0.00"}},
+        {"label": "bbb", "summary": {"n": 1},
+         "ci": {"mean_stock": "0.00-0.56"}},
+    ]
+    style_eval.print_table(runs)
+    out = capsys.readouterr().out
+    assert "0.00-0.00 0.00-0.56" in out

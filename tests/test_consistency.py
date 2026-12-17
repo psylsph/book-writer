@@ -1,7 +1,8 @@
 """Unit tests for the deterministic consistency linter."""
 
 from shared.consistency import (extract_banned_words, extract_quotas,
-                                lint_chapter, style_findings, style_metrics,
+                                lint_chapter, slop_index, staccato_index,
+                                style_findings, style_metrics,
                                 word_count, word_count_finding)
 
 USER_CONSTRAINTS = [
@@ -208,6 +209,43 @@ def test_flat_sentences_are_flagged_and_varied_ones_are_not():
                 if f["check"] == "flat_prose"]
 
 
+def test_slop_index_counts_stock_phrases_and_ignores_clean_text():
+    stock = ("She took a deep breath. A shiver ran down her spine. "
+             "He let out a breath he didn't know he was holding. " * 3)
+    clean = ("The ferry crossed at four. Rain worked at the shutters. "
+             "Marta counted the crates twice and wrote the total down. " * 3)
+    assert slop_index(stock) > slop_index(clean) == 0.0
+    assert slop_index("") == 0.0
+
+
+def test_staccato_index_ignores_dialogue_and_clean_sentences():
+    choppy = "She froze. The door. Open.\n\nHe ran.\n\n"
+    dialogue = ('"No," she said.\n\n"No."\n\n"Never."\n\n' * 4)
+    assert staccato_index(choppy) > 0
+    assert staccato_index(dialogue) == 0.0
+    assert staccato_index("") == 0.0
+
+
+def test_slop_phrases_match_with_stopwords_removed():
+    # the EQ-bench n-gram lists have their stopwords removed ("took deep
+    # breath"); n-grams of the raw stream matched almost none of them
+    for phrase in ("He took a deep breath.", "She could not help but feel it.",
+                   "Her voice was barely above a whisper."):
+        # at least one trigram hit (weight 8) per this many words
+        assert slop_index(phrase) >= 8 * 1000 / len(phrase.split()), phrase
+
+
+def test_slop_and_staccato_thresholds_are_opt_in():
+    text = ("She froze. The door. Open. She took a deep breath. "
+            "A shiver ran down her spine. " * 5)
+    assert not [f for f in style_findings(text, {})
+                if f["check"] in ("slop", "staccato")]
+    assert any(f["check"] == "slop"
+               for f in style_findings(text, {"max_slop_index": 1}))
+    assert any(f["check"] == "staccato"
+               for f in style_findings(text, {"max_staccato_index": 0.001}))
+
+
 def test_pov_slip_is_flagged_only_when_clear():
     first_person = ("I opened the door. I saw the body. My hands were wet. "
                     "I knew the man. I had met him before. I took the letter. "
@@ -287,6 +325,13 @@ def test_introduced_names():
                             "London.") == []
     assert introduced_names(before, "She told Darius about the tower in "
                             "London.") == ["Darius"]
+    # days, months and plurals of known names are not inventions: a run's
+    # re-drafts were all refused over "Monday", "Saturdays" and "Doyles"
+    assert introduced_names("Maggie Doyle came by.",
+                            "they met on Monday, as on Saturdays, at the "
+                            "Doyles and in August") == []
+    assert introduced_names("Maggie Doyle came by.",
+                            "they met at the Hendersons") == ["Hendersons"]
 
 
 def test_style_rules_lists_what_the_lint_checks():
@@ -403,3 +448,105 @@ def test_dropped_names_matches_any_part_of_a_name():
     before = "Mara spoke. Tom nodded. Crane watched."
     assert dropped_names(before, "Vance spoke. Crane watched.", names) == ["Tom"]
     assert dropped_names(before, before, names) == []
+
+
+# ------------------------------------------- recurring gestures (roadmap)
+
+from shared.consistency import (recurring_gesture_finding,  # noqa: E402
+                                recurring_gestures)
+
+_TIC_1 = "Nell put her hand in her pocket. Neither of them said anything."
+_TIC_2 = "Gabriel put his hands in his pockets. Neither of them said anything."
+_TIC_3 = ("The glass rattled. Theo put his hands in his pockets and waited. "
+          "Neither of them said anything about it.")
+
+
+def test_a_gesture_in_earlier_chapters_is_found_across_names_and_pronouns():
+    found = dict(recurring_gestures(_TIC_3, [_TIC_1, _TIC_2],
+                                    names=["Nell", "Gabriel", "Theo"]))
+    assert found == {"theo put his hands in his pockets": 2,
+                     "neither of them said anything": 2}
+
+
+def test_one_earlier_chapter_is_not_yet_a_tic():
+    assert recurring_gestures(_TIC_3, [_TIC_1], names=["Nell", "Theo"]) == []
+
+
+def test_common_filler_phrases_are_not_gestures():
+    earlier = ["It took a long time before the end.",
+               "For a long time before the war they waited."]
+    assert recurring_gestures("A long time before dawn, it rained.",
+                              earlier) == []
+
+
+def test_the_gesture_finding_names_the_phrases():
+    finding = recurring_gesture_finding(_TIC_3, [_TIC_1, _TIC_2],
+                                        ["Nell", "Gabriel", "Theo"])
+    assert finding["check"] == "recurring_gesture"
+    assert '"neither of them said anything" (in 2 earlier chapters)' in \
+        finding["detail"]
+    assert recurring_gesture_finding("Fresh words entirely here.",
+                                     [_TIC_1, _TIC_2]) is None
+
+
+def test_a_place_the_book_returns_to_is_not_a_gesture():
+    """Measured: "at the west end", "the north lean-to" were most of the
+    noise on a finished book; a gesture needs someone doing it."""
+    earlier = ["They met at the west end of the glasshouse.",
+               "Rain fell at the west end of the glasshouse."]
+    assert recurring_gestures("Theo waited at the west end of the glasshouse.",
+                              earlier) == []
+
+
+def test_feast_days_are_not_invented_names():
+    """Regression: a re-draft was refused for "Michaelmas"."""
+    from shared.consistency import introduced_names
+    before = "Rona rented the cottage for the autumn."
+    after = "Rona rented the cottage from Michaelmas to Martinmas, past Hogmanay."
+    assert introduced_names(before, after) == []
+
+
+def test_voice_samples_copied_into_the_prose_are_found():
+    """A measured run put the policeman's voice sample, with a population
+    the author had since changed, word for word into chapter 4."""
+    from shared.consistency import voice_echo_finding, voice_echoes
+    chars = [{"name": "Ewan Baird", "voice": "One policeman, two hundred "
+              "and forty people, and a tide that keeps its own appointments."},
+             {"name": "Rona", "voice": "A map is only a list of promises."}]
+    text = ("Ewan shrugged. “One policeman, two hundred and forty "
+            "people,” he said. The map was old.")
+    assert voice_echoes(text, chars) == [
+        ("Ewan Baird", "one policeman two hundred and forty people")]
+    finding = voice_echo_finding(text, chars)
+    assert finding["check"] == "voice_echo" and "Ewan Baird" in finding["detail"]
+    # five words in common is a coincidence, not a quotation
+    assert voice_echo_finding("It was only a list of promises.", chars) is None
+    assert voice_echo_finding(text, [{"name": "X"}]) is None
+
+
+def test_family_address_words_are_not_new_names():
+    """A re-draft was refused for "Gran" as an invented name."""
+    from shared.consistency import introduced_names
+    before = "Rona walked to the shore."
+    assert introduced_names(before, "Rona walked down. She thought of what "
+                            "Gran used to say, and what Mum said after.") == []
+
+
+def test_a_mystery_victim_talked_about_is_not_alive():
+    """Run 20261216-151951-c31f: three chapters of a mystery were sent back
+    for a dead keeper "acting alive" in his handwriting, in a clause with
+    another subject, and in another character's dialogue."""
+    name = "Callum"
+    assert not _dead_hits("Callum's hand elsewhere on sheet: upright.", name)
+    assert not _dead_hits("In the rough copy, in Callum Reid's own hand, it "
+                          "stood at 21.40.", name)
+    assert not _dead_hits("“Callum took it in himself, like he took "
+                          "everything in himself.”", name)
+    assert not _dead_hits('"Callum stood there every night," she said.', name)
+    assert not _dead_hits("Callum's face was grey against the stone.", name)
+    assert not _dead_hits("Callum, who she said walked the pier, was gone.", name)
+    # still alive on the page
+    assert _dead_hits("Callum's hand closed on her wrist.", name)
+    assert _dead_hits("Callum Reid walked down the stair.", name)
+    assert _dead_hits("“Leave it,” said Callum.", name)
+    assert _dead_hits("Callum's smile was the same as ever.", name)

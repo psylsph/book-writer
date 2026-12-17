@@ -40,6 +40,10 @@ def main(argv):
             code = e.code
         else:
             code = 0 if e.code is None else 1
+            if e.code is not None:
+                # sys.exit("Error: ...") prints that only when it reaches the
+                # interpreter; caught here, the log said nothing at all
+                print(e.code, flush=True)
     except KeyboardInterrupt:
         code = 130                        # what Ctrl-C would have returned
     except BaseException:

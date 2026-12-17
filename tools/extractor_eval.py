@@ -358,7 +358,7 @@ def main(argv=None):
                              "ignore the flag)")
     parser.add_argument("--reasoning-effort", action="append", default=[],
                         metavar="LABEL=EFFORT",
-                        help="reasoning effort for this target (low, medium, xhigh); "
+                        help="reasoning effort for this target (low, medium, high, xhigh); "
                              "default: the agent's built-in default")
     parser.add_argument("--temperature", action="append", default=[],
                         metavar="LABEL=T", help="extractor temperature")

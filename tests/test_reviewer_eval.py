@@ -258,7 +258,7 @@ def test_options_apply_only_to_the_labelled_target(tmp_path, stub_servers):
     by_model = {p["model"]: p for _, p in stub_servers}
     assert by_model["ma"].get("temperature") is None
     assert by_model["ma"]["chat_template_kwargs"] == \
-        {"reasoning_effort": "medium"}               # the reviewer default
+        {"reasoning_effort": "low"}                  # the reviewer default
     assert by_model["mb"]["temperature"] == 0.2
     assert by_model["mb"]["chat_template_kwargs"] == {"enable_thinking": False}
 
@@ -321,7 +321,7 @@ def test_a_reasoning_effort_applies_only_to_the_labelled_target(tmp_path,
              "--target", "b", "http://h:7001", "mb", "--cases", "clean-a",
              "--reasoning-effort", "b=xhigh"])
     by_model = {p["model"]: p for _, p in stub_servers}
-    assert by_model["ma"]["chat_template_kwargs"] == {"reasoning_effort": "medium"}
+    assert by_model["ma"]["chat_template_kwargs"] == {"reasoning_effort": "low"}
     assert by_model["mb"]["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
     with pytest.raises(SystemExit):
         _eval(tmp_path, ("a", 7001), extra=["--reasoning-effort", "ghost=low"])

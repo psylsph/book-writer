@@ -1,5 +1,7 @@
 """Cast, place and spelling checks (shared/scene_checks.py)."""
 
+import pytest
+
 from shared.consistency import style_findings, style_rules
 from shared.scene_checks import (cast_finding, chapter_cast, place_finding,
                                  seed_places, spelling_finding, spelling_hits)
@@ -108,3 +110,29 @@ def test_spelling_runs_as_a_style_rule():
     assert '"neighbor" -> "neighbour"' in findings[0]["detail"]
     assert any("British spelling" in r for r in style_rules(style))
     assert not any("British" in r for r in style_rules({}))
+
+
+# ------------------------------------------------ the chapter's narrator
+
+from shared.scene_checks import chapter_pov  # noqa: E402
+
+_CAST = [{"name": "Nell Hartley", "voice": "Right. Let's see it, then."},
+         {"name": "Gabriel Ashford", "voice": "It was my mother's.",
+          "aliases": ["Gabe"]},
+         {"name": "Theo Ashford"}]
+
+
+@pytest.mark.parametrize("chapter, expected", [
+    ({"summary": "Gabriel's POV. He walks the estate."}, "Gabriel Ashford"),
+    ({"summary": "The survey. (POV: Nell)"}, "Nell Hartley"),
+    ({"summary": "Told from Gabe's point of view."}, "Gabriel Ashford"),
+    ({"summary": "Seen through Nell's eyes."}, "Nell Hartley"),
+    ({"summary": "x", "pov": "Theo"}, "Theo Ashford"),
+    ({"title": "The Fall (Nell POV, heat 2)", "summary": "x"}, "Nell Hartley"),
+    ({"summary": "Ashford's POV."}, None),            # two Ashfords
+    ({"summary": "Maggie's POV."}, None),             # not in the bible
+    ({"summary": "Nell and Gabriel argue."}, None),
+])
+def test_chapter_pov(chapter, expected):
+    found = chapter_pov(chapter, _CAST)
+    assert (found or {}).get("name") == expected

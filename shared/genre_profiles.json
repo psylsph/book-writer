@@ -1,0 +1,114 @@
+{
+  "_about": "Genre profiles for book.genre_profile (see shared/genre.py and the README). Each profile is data, not code: the seed review's scene-length rule of thumb and the questions it asks unless the brief settles them, book defaults (an option config.yaml sets wins), default book.style lint rules (the same), and a block appended to the writer, reviewer and reviser prompts. The seed's own notes and style rules still win over a profile. Keys starting with _ are comments.",
+  "children": {
+    "label": "Children's picture book or early reader",
+    "scene_words": [100, 500],
+    "scene_text": "A scene in a picture book or early reader runs about 100-500 words; a chapter holds one scene, sometimes two. A short book is the form, not a fault: never recommend padding it",
+    "book": {"min_chapters": 1, "max_chapters": 12, "words_per_chapter": 400},
+    "style": {"max_hedges_per_1000": 4},
+    "questions": [
+      {"question": "What is the reading age, and is the book read aloud by an adult or read alone by the child?",
+       "why": "it sets the vocabulary, the sentence length and how much text a page can carry",
+       "default": "ages 4-7, read aloud by an adult"},
+      {"question": "What should a child feel when the book ends?",
+       "why": "a young reader's book is built around one feeling, and the ending must land it",
+       "default": "safe, and proud of the main character"}
+    ],
+    "writer": "This is a book for young children. Use short sentences (most under 12 words) and concrete, everyday words a child of the stated reading age knows. Rhythm, repetition and a refrain are welcome: the text is read aloud. The child (or animal) hero solves the problem by their own action, not an adult's. No real peril, romance, violence or adult worries beyond what a young child can bear, and no moral spelled out at the end: let the story show it.",
+    "reviewer": "This is a children's book. Also report, with the sentence quoted: words or sentences clearly too hard for the stated reading age; content more frightening or adult than a young child can bear; an adult solving the child hero's problem for them."
+  },
+  "middle_grade": {
+    "label": "Middle grade (ages 8-12)",
+    "scene_words": [600, 2000],
+    "scene_text": "A scene in a middle-grade novel usually runs about 600-2,000 words; a chapter holds one or two scenes, and chapters are short",
+    "book": {"min_chapters": 8, "max_chapters": 30, "words_per_chapter": 1500},
+    "style": {"max_hedges_per_1000": 6, "max_slop_index": 30},
+    "questions": [
+      {"question": "What age is the hero, and what age are the readers?",
+       "why": "middle-grade readers follow a hero a little older than themselves, and the vocabulary follows the readers",
+       "default": "a twelve-year-old hero, readers aged 9-12"},
+      {"question": "How dark may the danger get, and is there any romance?",
+       "why": "it sets the ceiling for peril and keeps the book on the right shelf",
+       "default": "real danger but no on-page death or gore; no romance beyond a friendship"}
+    ],
+    "writer": "This is a middle-grade novel (readers 8-12). Keep the point of view close to the young hero, whose choices drive the plot; adults may help but never take over. Clear, lively prose with plenty of dialogue and humour, short paragraphs, and chapters that end with a reason to turn the page. No gore, sex or swearing; peril is real but bounded.",
+    "reviewer": "This is a middle-grade novel. Also report, with the sentence quoted: content beyond the shelf (gore, sexual content, swearing); an adult solving the hero's central problem for them."
+  },
+  "romance": {
+    "label": "Romance",
+    "scene_words": [1000, 3000],
+    "scene_text": "A scene in a romance usually runs about 1,000-3,000 words; a chapter holds one to three scenes",
+    "book": {"min_chapters": 6, "max_chapters": 40},
+    "style": {"max_slop_index": 30, "max_hedges_per_1000": 8},
+    "questions": [
+      {"question": "Is the ending a happily-ever-after, a happy-for-now, or something else?",
+       "why": "the genre promises an emotionally satisfying ending; anything else must be agreed before planning",
+       "default": "a happily-ever-after"},
+      {"question": "How explicit are the intimate scenes: closed door, on the page but not graphic, or explicit?",
+       "why": "it sets how those scenes are written and how much of the book they take",
+       "default": "on the page but not graphic"},
+      {"question": "What keeps the two apart until the end?",
+       "why": "the central conflict carries the length; without one the middle sags",
+       "default": "what the brief already implies, made explicit by the planner"}
+    ],
+    "writer": "This is a romance. The relationship is the plot: every chapter moves it, closer or further apart. Give both leads their own wants and an inner reason they resist each other. Sensory, emotional prose is welcome where it carries feeling (a look, a touch, a held breath); keep the rest of the Economy guidance. Consent is clear and enthusiastic. Honour the agreed heat level and the ending the genre promises.",
+    "reviewer": "This is a romance. Also report, with the sentence quoted: a scene hotter or cooler than the agreed heat level; unclear consent; the leads' relationship stalling for a whole chapter."
+  },
+  "erotica": {
+    "label": "Erotic fiction",
+    "scene_words": [1000, 3000],
+    "scene_text": "A scene in erotic fiction usually runs about 1,000-3,000 words; a chapter holds one to three scenes, and an intimate scene is often a chapter's centre",
+    "book": {"min_chapters": 4, "max_chapters": 30},
+    "style": {"max_slop_index": 30, "max_hedges_per_1000": 8},
+    "questions": [
+      {"question": "How explicit should the intimate scenes be, and which words are in or out?",
+       "why": "explicitness and vocabulary are the author's choice and must be set before a line is written",
+       "default": "sensual and on the page but not graphic; no crude words"},
+      {"question": "How much of each chapter should the intimate scenes take, against the story around them?",
+       "why": "it sets the book's balance between plot and heat",
+       "default": "about a third, with the story carrying the rest"},
+      {"question": "Are there any limits: acts, dynamics or themes the book must never include?",
+       "why": "hard limits become constraints every chapter is checked against",
+       "default": "only consensual adults; nothing the brief does not name"}
+    ],
+    "writer": "This is erotic fiction for adults. Desire, tension and intimacy carry the story; write them with sensory, emotional specificity rather than mechanics, at exactly the explicitness and vocabulary the author set. Every character is an adult and every encounter is clearly consensual. Sensory prose is welcome in those scenes; keep the rest of the Economy guidance.",
+    "reviewer": "This is erotic fiction. Also report, with the sentence quoted: content more or less explicit than the author set, or vocabulary they ruled out; any doubt about consent or about a character being an adult."
+  },
+  "mystery": {
+    "label": "Mystery",
+    "scene_words": [1000, 3000],
+    "scene_text": "A scene in a mystery usually runs about 1,000-3,000 words; a chapter holds one to three scenes",
+    "book": {"min_chapters": 8, "max_chapters": 40},
+    "style": {"max_slop_index": 30},
+    "questions": [
+      {"question": "Who did it, how and why, and which clues let a careful reader work it out?",
+       "why": "fair play: the solution must be planted in earlier chapters, so the planner needs it now",
+       "default": "the culprit the brief implies; the planner plants at least three fair clues before the reveal"},
+      {"question": "Which red herrings or false suspects should mislead the reader?",
+       "why": "suspects carry the middle of a mystery",
+       "default": "two other suspects with motive and opportunity"},
+      {"question": "How graphic may the crime be: off the page, on the page, or detailed?",
+       "why": "it separates a cosy mystery from a crime novel",
+       "default": "off the page; the aftermath is shown, not the act"}
+    ],
+    "writer": "This is a mystery. Play fair: every clue the solution needs appears on the page before the reveal, stated plainly but without pointing at it, and the detective never knows something the reader has not been shown. Each chapter turns up at least one new fact, clue or suspect. Keep who did it hidden until the chapter the outline reveals it.",
+    "reviewer": "This is a mystery. Also report, with the sentence quoted: the solution or culprit given away before the outline reveals it; the detective using a fact the reader was never shown; a clue in this chapter that contradicts an earlier one."
+  },
+  "thriller": {
+    "label": "Thriller",
+    "scene_words": [800, 2500],
+    "scene_text": "A scene in a thriller usually runs about 800-2,500 words; a chapter holds one or two scenes and chapters are short",
+    "book": {"min_chapters": 10, "max_chapters": 50, "words_per_chapter": 2000},
+    "style": {"max_slop_index": 30, "max_hedges_per_1000": 6},
+    "questions": [
+      {"question": "What is the ticking clock: what happens, and when, if the hero fails?",
+       "why": "a deadline drives a thriller's pace",
+       "default": "the threat the brief implies, given a concrete deadline by the planner"},
+      {"question": "How violent may it get on the page?",
+       "why": "it sets how action and its consequences are written",
+       "default": "violence on the page but not lingered over"}
+    ],
+    "writer": "This is a thriller. Keep the pressure rising: each chapter raises the stakes, closes a door or springs a reversal, and most end on an open question. Action is clear and physical, with consequences that last. Tight, fast prose; let the hero be competent, wrong at times, and pay for it.",
+    "reviewer": "This is a thriller. Also report, with the sentence quoted: a chapter where the stakes and the danger stand still; an injury or a cost forgotten later in the same chapter."
+  }
+}

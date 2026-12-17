@@ -17,9 +17,11 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - name: "Lockfile is fresh (uv.lock matches pyproject.toml)"
+        run: uv lock --check
       - name: "Install dependencies (lockfile must be up to date)"
         run: uv sync --locked --extra web
       - name: "Lint (bug-catching rules)"
         run: uv run ruff check .
-      - name: "Tests (offline - no LLM, network or Docker needed)"
-        run: uv run pytest -q
+      - name: "Tests (offline - no LLM, network or Docker needed) + coverage floor"
+        run: uv run pytest -q --cov --cov-report=term-missing:skip-covered

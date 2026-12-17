@@ -65,9 +65,11 @@ def test_a_fresh_run_writes_the_whole_book(tmp_path, monkeypatch, capsys):
             "review_chapter_01.md", "diff_chapter_01.md",
             "run_stats.md", "run_stats.json"} <= interim
     # the seed carries an outline, so nothing was asked of the planner
-    assert fake.kinds == {"seed_review": 1, "architect": 1, "researcher": 2,
+    # (no "canon": the brief's fact check is opt-in)
+    assert fake.kinds == {"seed_review": 1, "architect": 1,
+                          "researcher": 2,
                           "writer": 2, "extractor": 2, "reviewer": 2,
-                          "polisher": 2}
+                          "polisher": 2, "final_read": 1}
     assert "PIPELINE COMPLETE" in capsys.readouterr().out
 
 
@@ -127,6 +129,31 @@ def test_plan_only_stops_after_the_outline_and_a_rerun_continues(
     assert run(monkeypatch, cfg) == 0
     assert fake.kinds["seed_review"] == 1        # not asked again on resume
     assert fake.kinds["architect"] == 1 and fake.kinds["writer"] == 2
+
+
+@pytest.mark.parametrize("book", ["", "  review_as_you_go: true\n"],
+                         ids=["draft-then-edit", "review-as-you-go"])
+def test_stop_after_pauses_at_a_chapter_boundary_and_a_rerun_goes_on(
+        tmp_path, monkeypatch, capsys, book):
+    fake = FakeLLM().install(monkeypatch)
+    cfg = write_config(tmp_path, book=book)
+    assert run(monkeypatch, cfg, "--stop-after", "1") == pipeline.PAUSED
+    printed = capsys.readouterr().out
+    assert "PAUSED after chapter 1" in printed and "Book written" not in printed
+    # chapter 1 finished (drafted and edited); chapter 2 not begun
+    assert fake.kinds["writer"] == 1 and fake.kinds["polisher"] == 1
+    assert "final_read" not in fake.kinds        # the whole book is not there yet
+    assert (out(tmp_path) / "chapters" / "chapter_01.md").exists()
+    assert not (out(tmp_path) / "chapters" / "chapter_02.md").exists()
+
+    assert run(monkeypatch, cfg) == 0                # no limit: to the end
+    assert fake.kinds["writer"] == 2 and fake.kinds["polisher"] == 2
+    assert "## Chapter 2: The Ferry" in (out(tmp_path) / "book.md").read_text()
+
+
+def test_stop_after_past_the_last_chapter_just_finishes(tmp_path, monkeypatch):
+    FakeLLM().install(monkeypatch)
+    assert run(monkeypatch, write_config(tmp_path), "--stop-after", "9") == 0
 
 
 def test_the_demo_seed_runs(tmp_path, monkeypatch):
@@ -269,7 +296,9 @@ def test_json_mode_is_requested_only_for_object_replies(tmp_path, monkeypatch):
             "response_format" in c["payload"])
     assert by_kind["architect"] == by_kind["extractor"] == {True}
     assert by_kind["reviewer"] == by_kind["seed_review"] == {True}
-    assert by_kind["writer"] == by_kind["planner"] == {False}  # arrays/prose
+    # the outline is a list, wrapped in {"chapters": [...]} for JSON mode
+    assert by_kind["planner"] == {True}
+    assert by_kind["writer"] == {False}                         # prose
 
 
 def test_a_server_without_json_mode_is_handled_gracefully(tmp_path,
@@ -308,3 +337,31 @@ def test_an_expanded_seed_is_the_master_across_a_restart(tmp_path, monkeypatch,
     assert (out(tmp_path) / "book.md").exists()
     bible = json.loads((out(tmp_path) / "state" / "bible.json").read_text())
     assert "The ferry sinks" in bible["seed"]
+
+
+def test_explicit_resume_fails_when_there_is_nothing_to_resume(
+        tmp_path, monkeypatch):
+    fake = FakeLLM().install(monkeypatch)
+    cfg = write_config(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["main.py", "--config", str(cfg),
+                                      "--resume", "--prompt", SEED])
+    with pytest.raises(SystemExit) as exc:
+        pipeline.main()
+    assert "--resume: there is no saved run" in str(exc.value.code)
+    assert fake.chat_calls == 0
+
+
+def test_explicit_resume_continues_a_saved_run(tmp_path, monkeypatch):
+    cfg = write_config(tmp_path)
+    FakeLLM().install(monkeypatch)
+    assert run(monkeypatch, cfg) == 0
+    fake = FakeLLM().install(monkeypatch)
+    assert run(monkeypatch, cfg, "--resume") == 0
+    assert fake.kinds.get("writer", 0) == 0          # nothing rewritten
+
+
+def test_resume_and_no_resume_cannot_be_combined(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["main.py", "--resume", "--no-resume"])
+    with pytest.raises(SystemExit) as exc:
+        pipeline.main()
+    assert exc.value.code == 2                       # argparse usage error

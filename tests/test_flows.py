@@ -236,7 +236,10 @@ def _editor(monkeypatch, tmp_path, drafts, prose, book="", agents="",
     set_story("chronology", {})
     monkeypatch.setattr(editor, "generate_prose", prose)
     if reviewer:
-        monkeypatch.setattr(editor, "run_reviewer", reviewer)
+        monkeypatch.setattr(editor, "run_reviewer", reviewer
+                            if "prefix" in reviewer.__code__.co_varnames
+                            else lambda n, t, text, prefix="review":
+                            reviewer(n, t, text))
     return out
 
 
@@ -858,7 +861,7 @@ def test_the_stages_that_run_follow_the_config(tmp_path, monkeypatch, book,
     if "researcher" not in agents:          # off unless the case turns it on
         agents = "  researcher:\n    enabled: false\n" + agents
     _config(tmp_path, book=book, agents=agents)
-    _stub_pipeline(monkeypatch, run_interleaved=lambda: None,
+    _stub_pipeline(monkeypatch, run_interleaved=lambda **k: None,
                    save_book=lambda drafts: None)
     run = pipeline.Run("seed", interleave=pipeline.review_as_you_go())
     phases = []
@@ -885,3 +888,156 @@ def test_a_stage_can_stop_the_pipeline(tmp_path, monkeypatch):
     _stub_pipeline(monkeypatch, run_planner=lambda **k: [],
                    run_writer=lambda **k: pytest.fail("must not run"))
     assert pipeline._run_stages(pipeline.Run("seed"), []) == 1
+
+
+# ------------------------------------- a re-review is a fresh sample
+# Run 20261216-095752-d05f: round 1 fixed what it was given ("seven weeks"
+# -> "five weeks"), the re-review found two other, older problems ("Nine
+# year I've known that thing" for a forty-year gardener), and the count
+# 2 -> 2 stopped the chapter as "no progress" with them unfixed. Three
+# other chapters were rejected as "worse" the same way.
+
+OLD = "Maggie said she had known that pool for nine year exactly."
+OTHER = "The bowser had come up from the farm at Stocksfield at noon."
+
+
+def _issue(quote):
+    return {"type": "timeline", "description": f'It says "{quote}" here.',
+            "fix": ""}
+
+
+def test_problems_a_rereview_only_noticed_get_their_own_round(tmp_path,
+                                                             monkeypatch):
+    draft = _words(120) + " " + OLD + " " + OTHER
+    fixed_one = draft.replace("nine year", "forty year")
+    fixed_both = fixed_one.replace("at noon", "at nine")
+    review, seen = _scripted_reviews(("revise", [_issue(OLD)]),
+                                     ("revise", [_issue(OTHER)]),
+                                     ("pass", []))
+    revisions = iter([fixed_one, fixed_both])
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            return next(revisions)
+        return _echo_polish(prompt)
+
+    _editor(monkeypatch, tmp_path, {1: draft}, prose, reviewer=review)
+    editor.run_editor()
+    assert STORY["final"][1] == fixed_both
+    assert len(seen) == 3
+    diff = (tmp_path / "out" / "interim" / "diff_chapter_01.md").read_text()
+    assert "first review missed" in diff
+
+
+def test_a_revision_is_not_blamed_for_problems_it_did_not_cause(tmp_path,
+                                                               monkeypatch):
+    third = "Gabriel had rung Theo on the Tuesday before the survey."
+    draft = _words(120) + " " + OLD + " " + OTHER + " " + third
+    fixed = draft.replace("nine year", "forty year")
+    review, _ = _scripted_reviews(("revise", [_issue(OLD)]),
+                                  ("revise", [_issue(OTHER), _issue(third)]),
+                                  ("revise", [_issue(OTHER), _issue(third)]))
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            return fixed
+        return _echo_polish(prompt)
+
+    _editor(monkeypatch, tmp_path, {1: draft}, prose, reviewer=review,
+            book="  revision_rounds: 2\n")
+    editor.run_editor()
+    # 1 issue -> 2 used to be "more or worse problems": the fix was thrown away
+    assert "forty year" in STORY["final"][1]
+
+
+def test_a_revision_that_causes_a_problem_is_still_rejected(tmp_path,
+                                                           monkeypatch):
+    draft = _words(120) + " " + OLD
+    worse = (_words(120) + " Maggie said she had known that pool for forty "
+             "year. Then Gabriel walked out of the hall a second time.")
+    review, _ = _scripted_reviews(
+        ("revise", [_issue(OLD)]),
+        ("revise", [_issue("Then Gabriel walked out of the hall a second time"),
+                    _issue("Maggie said she had known that pool for forty")]))
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            return worse
+        return _echo_polish(prompt)
+
+    _editor(monkeypatch, tmp_path, {1: draft}, prose, reviewer=review,
+            book="  revision_rounds: 1\n  redraft_on_rejection: false\n")
+    editor.run_editor()
+    assert STORY["final"][1] == draft
+
+
+def test_compare_reviews_lines_up_two_samples():
+    from agents.reviewer import compare_reviews
+    before = f"{OLD} {OTHER}"
+    after = before.replace("nine year", "forty year")
+    gap = {"type": "outline_gap", "description": "the letter is never found",
+           "fix": ""}
+    unresolved, introduced, noticed = compare_reviews(
+        [_issue(OLD), _issue(OTHER), gap],
+        [_issue(OTHER), dict(gap), _issue("pool for forty year exactly")],
+        before, after)
+    assert [i["description"] for i in unresolved] == [
+        _issue(OTHER)["description"], gap["description"]]
+    assert [i["description"] for i in introduced] == [
+        _issue("pool for forty year exactly")["description"]]
+    assert noticed == []                    # OTHER is a re-report, not news
+
+
+def _prefixed_reviews(*replies):
+    """Like _scripted_reviews, but records the review file each call names."""
+    calls = []
+    replies = iter(replies)
+
+    def review(n, title, text, prefix="review"):
+        calls.append(prefix)
+        return next(replies)
+    return review, calls
+
+
+def test_a_rejected_revision_says_what_it_added(tmp_path, monkeypatch):
+    """The notes once said only "problem score 5 -> 10": the re-review is
+    kept under its own name and the notes name what the revision added."""
+    setting = {"type": "setting", "description": "moved the island to Wales",
+               "fix": ""}
+    review, prefixes = _prefixed_reviews(("revise", [TIMELINE_ISSUE]),
+                                         ("revise", [TIMELINE_ISSUE, setting]))
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            return _words(120, "worse")
+        return _echo_polish(prompt)
+
+    out = _editor(monkeypatch, tmp_path, {1: _words(120)}, prose,
+                  book="  redraft_on_rejection: false\n", reviewer=review)
+    editor.run_editor()
+    assert prefixes == ["review", "rereview_r1"]
+    diff = (out / "interim" / "diff_chapter_01.md").read_text()
+    assert "new in the revision: [setting] moved the island to Wales" in diff
+    assert "rereview_r1_chapter_01.md" in diff
+    assert "worse" not in STORY["final"][1]
+
+
+def test_an_accepted_revision_rewrites_the_chapter_review(tmp_path,
+                                                          monkeypatch):
+    """review_chapter_NN.md describes the text the run kept: the accepted
+    revision's re-review, not the first draft's review."""
+    written = []
+    monkeypatch.setattr(editor, "write_review",
+                        lambda n, title, issues: written.append((n, issues)))
+    review, prefixes = _prefixed_reviews(("revise", [TIMELINE_ISSUE]),
+                                         ("pass", []))
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            return _words(120, "fixed")
+        return _echo_polish(prompt)
+
+    _editor(monkeypatch, tmp_path, {1: _words(120)}, prose, reviewer=review)
+    editor.run_editor()
+    assert prefixes == ["review", "rereview_r1"]
+    assert written == [(1, [])]

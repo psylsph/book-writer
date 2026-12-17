@@ -19,6 +19,7 @@ web = [
 dev = [
     "httpx>=0.28.1",
     "pytest>=8.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.16.10",
 ]
 
@@ -29,6 +30,16 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.coverage.run]
+# the application code; tests/ is not measured
+source = ["agents", "shared", "web", "tools", "main", "make_epub"]
+
+[tool.coverage.report]
+# CI fails below this (`pytest --cov --cov-fail-under`, see
+# .github/workflows/tests.yml). Measured at 93% when the floor was set;
+# raise it as coverage grows, never lower it to make a change pass.
+fail_under = 90
 
 [tool.ruff]
 line-length = 100

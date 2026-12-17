@@ -54,12 +54,12 @@ shows you the run while it happens, questions and all (see
 A run is a seed review followed by six agents:
 
 - **Seed reviewer**: reads the seed before anything is written, lists the scenes it actually supplies (with quotes that code verifies), works out whether they fill the length you asked for, and — with your answers — expands the seed until it does. The kept expansion becomes the run's master seed
-- **Architect**: reads your seed prompt and distills it into a *story bible* (title, genre, tone, characters, world, constraints)
-- **Planner**: builds the chapter outline — **honoring your outline if you provided one**, only expanding it if you ask for more chapters
+- **Architect**: reads your seed prompt and distills it into a *story bible* (title, genre, tone, characters with a sample of each voice, world, constraints)
+- **Planner**: builds the chapter outline — **honoring your outline if you provided one**, only expanding it if you ask for more chapters — then critiques its own plan for LLM habits (a safe ending, every thread tied with a bow, a twist that was never set up) and revises only those
 - **Researcher (Lore Keeper)**: writes a per-chapter brief: which characters are on page, setting details, plot beats, continuity notes
 - **Writer**: drafts each chapter with continuity — it sees the story bible, the chapter brief, a rolling summary, and structured **story facts** (who is alive, who has met whom, relationship states, timeline), and records a structured story state after each chapter
 - **Reviewer**: checks every draft against the story state for dead-character resurrection, relationship regression/leaps (characters acting like strangers after they've met or become lovers), knowledge errors, and timeline/setting contradictions
-- **Editor**: runs bounded revision rounds until deterministic lint + reviewer findings are fixed, then a final polish pass with a lint guard
+- **Editor**: runs bounded revision rounds until deterministic lint + reviewer findings are fixed, then a final polish pass with a lint guard; once the book is complete, reads it as a whole and writes a report on arc, pacing, earned changes and unresolved threads (`interim/final_read.md`; it rewrites nothing unless `book.final_read_fixes` asks it to act on the report)
 
 All agents share one context object; every LLM call goes through a single configured client with timeouts and retries. The full flow is drawn in [How It Works](#how-it-works); the model these runs are tuned for is in [Recommended models](#recommended-models).
 
@@ -94,6 +94,8 @@ multi-agent-book-writer/
 │   ├── llm_client.py      # single LLM client: config, timeout, retries
 │   ├── llm_utils.py        # JSON extraction / output cleanup helpers
 │   ├── story_state.py      # chronology: merge/render story facts
+│   ├── story_calendar.py   # dates/times/ages per chapter, checked across chapters
+│   ├── genre.py            # book.genre_profile (profiles in genre_profiles.json)
 │   ├── consistency.py      # deterministic lint: bans, quotas, timeline
 │   ├── extraction_checks.py # grounding/death checks on extracted story state
 │   ├── scene_checks.py     # cast, county and spelling checks per chapter
@@ -358,18 +360,23 @@ uv run main.py --demo 2   # same, but only the first 2 chapters
 | `--model NAME` | Override `llm.model` for this run. |
 | `--out FILE` | Override the output filename (written under `output.directory`). |
 | `--plan-only` | Stop after the seed review, story bible and outline. Rerun without it to write the book; it continues from that plan. |
+| `--stop-after N` | Pause once chapters 1..N are finished (drafted and edited), with everything saved, so you can read them before the rest is written. Exits with code 75; rerun (with a higher `--stop-after`, or without it) to go on. |
 | `--seed-review MODE` | Override `book.seed_review` for this run: `ask`, `warn`, `auto` or `off`. See [Seed review](#seed-review). |
+| `--resume` | Continue the saved run, and fail if there is none. Resuming is automatic anyway; this makes the intent explicit in scripts. |
 | `--no-resume` | Ignore the saved run and start over from the seed. See [Resume](#resume). |
+| `--recheck` | Re-run the enabled review checks on the finished chapters of the saved run and write `output/interim/recheck_report.md`; exits without rewriting or resuming anything. |
+| `--rework N --instruction TEXT` | Rework chapter N of the saved run as asked (`"rewrite scene 2 so the argument happens in the car"`), then exit. The model changes what the instruction needs and copies the rest; the chapter, the assembled book and the story facts later chapters build on are updated, and the replaced version is kept in `interim/before_rework_chapter_NN_<time>.md`. A number the rework changed ("240 people" -> "six") is then looked for where later prompts get it: a character's voice sample and the lore brief of a chapter not yet written lose the stale sentence, and anything else still giving the old figure (a written chapter, the bible's own text, the seed) is listed in `interim/stale_after_rework_chapter_NN.md` for you to rework. Only a reply that lost most of the chapter or garbled words is refused. `--preview` only saves the result to `interim/rework_chapter_NN.md`; `--rework-request FILE` takes the request as JSON (`instruction`, optional `text` to rework instead of the saved chapter, `apply`). |
 | `--mcp` | Run as an MCP server on stdio instead of writing a book, so an agent can drive the writer. See [MCP server](#mcp-server-optional). |
 | `-h`, `--help` | Show the built-in help. |
 
 With no seed option the bundled example is used — unless an interrupted run is
 waiting in `output/state/`, in which case its saved seed is reused.
 
-There is no `--resume` flag: resuming is automatic whenever
-`output/state/bible.json` exists. Rerun the same command after a crash or
-Ctrl-C and the run continues from the last saved chapter. Add `--no-resume`
-to discard that state and start fresh. A different `--seed`/`--prompt`, or a
+Resuming is automatic whenever `output/state/bible.json` exists: rerun the
+same command after a crash or Ctrl-C and the run continues from the last
+saved chapter. `--resume` says so explicitly and stops with an error when
+there is nothing to resume (useful in scripts). Add `--no-resume` to discard
+that state and start fresh. A different `--seed`/`--prompt`, or a
 different `-c`, than the saved run is refused unless you add `--no-resume`.
 
 ### The seed prompt format
@@ -479,8 +486,12 @@ are divided.
    words a chapter", "chapters of about 1.8k words", "(about 2,000 words)" on
    an outline line) is read by code and overrides `book.words_per_chapter`: a
    range is aimed at its middle (1,600), and the recommendation is kept inside
-   it. The statement is then **taken out of the seed** (the sentence that
-   states it; the rest of the line stays), and out of any expansion or answer
+   it. Without one, `book.words_per_chapter` (a per-book setting included) is
+   the length: the review's recommendation sets only the chapter count, and a
+   different length it suggests is kept as a total (8 x 2,800 words at 2,500
+   a chapter is 9 chapters), with a line in the log saying so. The statement is then **taken out of the seed** (the sentence that
+   states it; the rest of the line stays, and a chapter count in it stays as
+   "Eight chapters."), and out of any expansion or answer
    that writes one in, so every later prompt sees one length: the number the
    run settled on. The log lists what was removed. Your seed file is not
    changed, and rerunning with it is still recognised as the same run. A
@@ -512,7 +523,15 @@ it, and review the expanded seed again until the reviewer asks nothing more —
 then take the recommended size if the request still does not fit; no terminal
 needed, and it stops after `book.seed_auto_rounds` expansion rounds, default 5,
 as a guard against a model that always asks; 0 reviews without expanding), or
-`off`. `--plan-only` stops after the outline so you can
+`off`. Nobody reads an `auto` round before it becomes the seed, so auto mode
+refuses what would turn a suggestion into canon: one resting on material the
+reviewer marked as not in the seed, one fixing a chapter count or chapter
+length the seed never stated, and one that sets the story's span ("confined to
+a single day") to something other than the span the seed states ("eight
+weeks"). Each refusal is logged. If a round's re-review recommends fewer than
+three quarters of the chapters the unexpanded seed was given (14 to 5 in one
+run), that round is undone, the previous seed stands, and the loop stops;
+the undone text stays in `interim/seed_round_NN.md`. `--plan-only` stops after the outline so you can
 read the plan cheaply, then rerun without it to write the book.
 
 ## Making an EPUB
@@ -669,21 +688,33 @@ the agent disconnects. Only one book is written at a time across both.
 
 | Tool | What it does |
 |---|---|
+| `get_seed_template` | A blank seed, the questions to ask the author for each section, and the format rules, so an agent can interview a user and write the seed with them. |
+| `check_seed` | Parse a seed the way the writer will (no LLM): title, characters, constraints, outline chapters and per-chapter length it reads, plus `problems` that would silently lose material. |
 | `get_config` | Defaults and the per-book `settings` start_book accepts (optionally the endpoint's models). |
 | `list_books` | Every run with its state, title and chapter counts. |
-| `start_book` | Start a book from a seed (`chapters`, `model`, `plan_only`, `seed_review`, `settings`); returns the run id at once. |
-| `resume_book` | Continue a stopped, interrupted or plan-only run. |
+| `start_book` | Start a book from a seed (`chapters`, `model`, `plan_only`, `seed_review`, `settings`, `stop_after`); returns the run id at once. |
+| `resume_book` | Continue a stopped, interrupted, paused or plan-only run; `stop_after` pauses it again. |
 | `book_status` | State, per-chapter progress, ETA and the readable files. |
 | `read_log` | The run's console output: the tail, or from an index on. |
 | `get_question` / `answer_question` | The seed review's pending question and its answer (`answers` for a form). |
 | `stop_book` | Stop a run; the partial book is saved for `resume_book`. |
 | `read_file` | A listed text output (book, seed, bible, chapters, reports) in slices. |
+| `rework_chapter` | Rework one written chapter as instructed (`chapter`, `instruction`, optional `text` to rework your own version, `apply: false` to preview); runs in the background like a book and returns the `result_file` to read. See `--rework`. |
 | `make_epub` | Build the EPUB and return its path. |
 
 A book takes hours, so nothing waits: the agent starts it, then polls
 `book_status`. With `seed_review: ask` the review waits for
 `answer_question`; a question nobody answers within 15 minutes
-(`BOOKWRITER_ASK_TIMEOUT`) keeps the seed as written.
+(`BOOKWRITER_ASK_TIMEOUT`) keeps the seed as written. To check each chapter
+before the next is written, pass `stop_after: N`: the run stops as `paused`
+once chapters 1..N are done; read them, then `resume_book` with
+`stop_after: N+1` (or without it, to write the rest). The GUI shows a paused
+run and its Resume button writes to the end.
+
+`answer_question` tells its failures apart: a retry of an answer already
+taken is accepted again (`duplicate: true`), a stale or mistyped id is
+refused with the id of the question actually pending, so the agent can
+answer that one.
 
 Hermes Agent (`~/.hermes/config.yaml`):
 
@@ -886,7 +917,9 @@ starts over.
 2. **Architect**: seed prompt → structured story bible (JSON, with a
    no-LLM fallback that keeps the raw seed)
 3. **Planner**: seed outline (if any) or LLM-generated JSON outline, validated
-   and normalized
+   and normalized; unless `book.plan_critique: false`, one reflection pass then
+   names the plan's LLM habits and revises only those (the author's own
+   chapters are never touched)
 4. **Researcher**: a lore brief per chapter, keyed by chapter number
 5. **Writer**: drafts each chapter from bible + brief + story facts + rolling
    summary; after each chapter one call produces both the next-chapter summary
@@ -902,7 +935,9 @@ starts over.
    guard that keeps whichever version is cleaner
 7. **Save**: `output/draft.md` (created automatically) plus
    `output/story_bible.md` and `output/interim/lint_report.md` (includes
-   per-chapter word counts with **SHORT** flags)
+   per-chapter word counts with **SHORT** flags). With `book.final_read: true`
+   (the default) the finished book is then read as a whole and
+   `output/interim/final_read.md` is written (see [Review quality](#review-quality))
 
 Steps 5 and 6 run over all chapters in one pass by default. With
 `book.review_as_you_go: true` the same two steps are interleaved per chapter
@@ -919,15 +954,27 @@ you can follow a run as it happens (the previous run is archived to
 output/interim/
 ├── story_bible.md        # as soon as the architect finishes
 ├── outline.md            # as soon as the planner finishes
+├── plan_critique.md      # the plan critique pass, when it runs
 ├── lore_chapter_NN.md    # per-chapter briefs, one by one
 ├── draft_chapter_NN.md   # each chapter draft, right after writing
 ├── summaries.md          # rolling chapter summaries (rewritten per chapter)
 ├── story_state.md        # rolling chronology: meetings, deaths, relationships
 ├── search_chapter_NN.md  # web fact-check claims, results, verdicts (if enabled)
-├── review_chapter_NN.md  # reviewer verdicts + issues per chapter
+├── review_chapter_NN.md  # reviewer verdicts + issues on the text the run kept
+├── rereview_rK_chapter_NN.md  # the review of revision round K (kept or not)
+├── canon_review_chapter_NN.md # canon check: each brief fact asked, its answer (also canon_rereview_rK_...)
 ├── diff_chapter_NN.md    # what the editor changed: draft -> final, with its decisions
 ├── edited_chapter_NN.md  # each edited chapter
 ├── lint_report.md        # final deterministic lint across the book
+├── final_read.md         # whole-book report: arc, pacing, unresolved threads
+├── final_read_fixes.md   # the chapter fixes taken from it (book.final_read_fixes)
+├── recheck_chapter_NN.md # --recheck re-reviews (the run's own stay intact)
+├── recheck_report.md     # --recheck summary
+├── rework_chapter_NN.md  # --rework's result (kept even when refused)
+├── before_rework_chapter_NN_<time>.md  # the version a rework replaced
+├── stale_after_rework_chapter_NN.md  # figures the rework changed, and where the old ones were
+├── redraft_chapter_NN.md # a chapter re-drafted after a failed revision
+├── redraft_review_chapter_NN.md  # that re-draft's review
 └── run_stats.md/.json    # LLM calls, tokens, time per agent and phase
 ```
 
@@ -962,9 +1009,9 @@ optional. A misspelled key is reported at startup, and so is a value of the
 wrong type (`revision_rounds: two`, `stream: "maybe"`): it falls back to its
 default with a `[CONFIG]` warning instead of crashing the run later. Keys:
 
-- **book**: `auto_chapters`/`min_chapters`/`max_chapters` (LLM-suggested chapter count and its clamp), `num_chapters` (fallback), `words_per_chapter` (target length), `word_count_tolerance` (enforced minimum as a fraction of the target — short chapters are lint findings and get sent back for substantive expansion, never padding), `extra_length_rounds` (additional revision rounds granted for length only, while each round still adds ≥15%), `max_length_ratio` (chapters over this multiple of the target get one tightening pass; 0 = never; see [Review quality](#review-quality)), `revision_rounds` (review/revise passes per chapter; 0 disables revision), `summary_window` (how many recent chapter summaries the writer/reviewer see in full; older ones are cut to a sentence), `review_as_you_go` (see [Review as you go](#review-as-you-go)), `review_checks` and `repetition_lint` (see [Review quality](#review-quality)), `name_lint_ignore` (words the name-typo lint must never flag), `extraction_checks` (see [Review quality](#review-quality)), `style` (deterministic style lint: banned stock phrases, hedging, flat rhythm, POV/tense slips, British spelling; see [Review quality](#review-quality))
-- **llm**: `base_url`, `api_key` (`""`, plain value, or `env:VAR`; `LLM_API_KEY` env var is the fallback), `model`, `timeout` (per request), `retries` (with backoff), `max_tokens` (optional per-request cap; replies cut off by a length limit are continued automatically), `endpoint_wait` (seconds to wait for a downed/reloading server before aborting a phase), `reasoning_effort` (`""`, `low`, `medium`, `xhigh` = the maximum; sent as `chat_template_kwargs.reasoning_effort` for Qwen3.8-style thinking models. When set, the researcher and extractor default to `low` and the reviewer to `medium`; the other stages use the value as set. Empty sends no thinking controls to anyone), `enable_thinking` (`true`/`false`; sent as `chat_template_kwargs.enable_thinking` when set; reportedly unsupported on Qwen3.8), `stream`, `stream_max_seconds`, `json_mode` and `context_window` (see [Observability](#observability)), `sampling` (extra sampler fields sent verbatim; llama.cpp/Ollama only, see [Observability](#observability))
-- **agents**: per-agent `model` (default `llm.model`; each must exist on the same server and is checked at startup), `reasoning_effort` / `enable_thinking` / `max_tokens` / `sampling` (override the `llm.*` value; an empty `reasoning_effort:` sends nothing for that agent). The researcher, extractor, verifier and reviewer, which only produce short structured replies, have a built-in output ceiling (6000 / 6000 / 2000 / 8000 tokens; the `knowledge` check 6000) unless you set `max_tokens`: a model that loops while writing JSON otherwise never stops and `temperature` for `seed_reviewer` (the seed review), `architect`, `planner`, `researcher`, `verifier` (judging search results and the second check), `writer`, `extractor` (per-chapter JSON continuity extraction), `reviewer`, `knowledge` (the secret-knowledge check), `editor` — only sent when set; otherwise the server/model default applies — and `enabled` for `researcher`/`reviewer`/`editor` (disable them to speed things up)
+- **book**: `auto_chapters`/`min_chapters`/`max_chapters` (LLM-suggested chapter count and its clamp), `num_chapters` (fallback), `words_per_chapter` (target length), `word_count_tolerance` (enforced minimum as a fraction of the target — short chapters are lint findings and get sent back for substantive expansion, never padding), `extra_length_rounds` (additional revision rounds granted for length only, while each round still adds ≥15%), `max_length_ratio` (chapters over this multiple of the target get one tightening pass; 0 = never; see [Review quality](#review-quality)), `revision_rounds` (review/revise passes per chapter; 0 disables revision), `redraft_on_rejection` (when a revision makes a chapter worse, drop the timeline/constraint findings its outline itself calls for, then write the chapter once afresh and keep it only if it has fewer problems; see [Review quality](#review-quality)), `summary_window` (how many recent chapter summaries the writer/reviewer see in full; older ones are cut to a sentence), `review_as_you_go` (see [Review as you go](#review-as-you-go)), `plan_critique` (one reflection pass over the generated outline), `final_read` (the whole-book report after the last edit) and `final_read_fixes` (how many chapter reworks that report may make; 0 = report only), `genre_profile` (a genre's conventions for the seed review, writer and reviewer; see [Review quality](#review-quality)), `review_checks` (default every check but the opt-in `canon`), `revision_mode` and `repetition_lint` (see [Review quality](#review-quality)), `name_lint_ignore` (words the name-typo lint must never flag), `extraction_checks` (see [Review quality](#review-quality)), `style` (deterministic style lint: banned stock phrases, slop and staccato density, hedging, flat rhythm, POV/tense slips, British spelling; see [Review quality](#review-quality))
+- **llm**: `base_url`, `api_key` (`""`, plain value, or `env:VAR`; `LLM_API_KEY` env var is the fallback), `model`, `timeout` (per request), `retries` (with backoff), `max_tokens` (optional per-request cap; replies cut off by a length limit are continued automatically), `endpoint_wait` (seconds to wait for a downed/reloading server before aborting a phase), `reasoning_effort` (`""`, `low`, `medium`, `high`, `xhigh` = the maximum; `medium` is Qwen3.8-only and Qwen4 rejects it; sent as `chat_template_kwargs.reasoning_effort` for Qwen3.8-style thinking models. When set, the researcher, extractor and reviewer default to `low`; the other stages use the value as set. Empty sends no thinking controls to anyone), `enable_thinking` (`true`/`false`; sent as `chat_template_kwargs.enable_thinking` when set; reportedly unsupported on Qwen3.8), `stream`, `stream_max_seconds`, `json_mode`, `context_window` and `seed` (see [Observability](#observability)), `sampling` (extra sampler fields sent verbatim; llama.cpp/Ollama only, see [Observability](#observability))
+- **agents**: per-agent `model` (default `llm.model`; each must exist on the same server and is checked at startup), `reasoning_effort` / `enable_thinking` / `max_tokens` / `sampling` / `seed` (override the `llm.*` value; an empty `reasoning_effort:` sends nothing for that agent). The researcher, extractor, verifier and reviewer, which only produce short structured replies, have a built-in output ceiling (6000 / 6000 / 2000 / 8000 tokens; the `knowledge` check 6000) unless you set `max_tokens`: a model that loops while writing JSON otherwise never stops and `temperature` for `seed_reviewer` (the seed review), `architect`, `planner`, `researcher`, `verifier` (judging search results and the second check), `writer`, `extractor` (per-chapter JSON continuity extraction), `reviewer`, `knowledge` (the secret-knowledge check), `editor` — only sent when set; otherwise the server/model default applies — and `enabled` for `researcher`/`reviewer`/`editor` (disable them to speed things up)
 - **Endpoint variables**: `BOOKWRITER_LLM_BASE_URL` and `BOOKWRITER_SEARXNG_URL`, when set, replace `llm.base_url` and `web_search.searxng_url` for every run, CLI and web GUI alike (`load_config` prints a `[CONFIG]` line saying so). Where the servers are is a fact about the machine, not the book. Example: a SearXNG container on a Docker network publishes no port, so on the host run `BOOKWRITER_SEARXNG_URL=http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' searxng):8080 uv run main.py --seed ...`. The CLI also reads `.env` next to `main.py` (the file `docker compose` reads), so API keys such as `TINYFISH_API_KEY`, `PARALLEL_API_KEY` and `LLM_API_KEY` put there once work for both; variables already in the environment win, and only names, never values, are printed. An endpoint variable in `.env` whose host does not resolve on the host (`host.docker.internal`, a compose service name like `searxng`) is skipped for the CLI with a `[CONFIG]` line, and `config.yaml`'s address is used. An address that works on both sides, such as the SearXNG container's IP on its Docker network, serves the CLI and the container alike. `.env` is in `.dockerignore`, so keys are never baked into the image.
 - **web_search**: `enabled`, `searxng_url`, `auto_start`, `docker_image`, `queries_per_chapter`, `results_per_query`, `snippet_chars`, `categories`, `timeout`, `double_check`, `banned_terms`, `block_character_names`, `min_interval`, `providers`, `parallel_url`, `parallel_api_key`, `tinyfish_url`, `tinyfish_api_key` (see [Web fact-checking](#web-fact-checking-optional))
 - **output**: `directory`, `filename`, `overwrite` (`false` appends `-1`, `-2`, ... instead of clobbering), `interim` (progress artifacts under `<directory>/interim/`), `log` (copy console output to `<directory>/logs/run-<time>.log`)
@@ -1000,7 +1047,29 @@ same files, so you can resume a run in either mode.
 Each chapter goes through the lint, the reviewer and the editor. Beyond the
 continuity checks (deaths, who has met, timeline) there are:
 
-- **Reviewer checks** (`book.review_checks`, default all four):
+- **Re-draft when revising makes it worse** (`book.redraft_on_rejection`,
+  default on). A revision that raises the chapter's problem score is rejected,
+  and patching the same draft again tends to repeat that, so instead: the
+  surviving timeline and constraint findings are checked against the chapter's
+  outline entry in one call, and those that object to what the outline itself
+  calls for are dropped (the plan was settled before drafting). If problems
+  remain, the chapter is written once afresh from its first-draft prompt, told
+  what to avoid, which events to keep and (when the next chapter is already
+  drafted) how that chapter opens. A re-draft that loses most of the chapter
+  or names people the story never used is refused; otherwise it is linted and
+  reviewed (into `interim/redraft_review_chapter_NN.md`, which becomes the
+  chapter's review only if the re-draft is used). It replaces the earlier
+  version only with a lower problem score, and then the chapter's story facts
+  are re-extracted from it; either way it is saved as
+  `interim/redraft_chapter_NN.md`, and the first draft stays in the run's
+  state. Costs up to one more draft and review per such chapter. Skipped when
+  an earlier revision round of the same chapter was kept and lowered its
+  score: that chapter is improving, not failing (on a test mystery 6 of 7
+  such re-drafts were refused, and the one kept threw away two rounds of
+  accepted edits for one point).
+
+- **Reviewer checks** (`book.review_checks`, default the first four; `canon`
+  is opt-in):
   `continuity`; `outline` (does the chapter deliver the beats its outline entry
   and lore brief require? only entirely missing beats count); `constraints`
   (your seed's rules a word-counter can't check: POV, tense, content and style);
@@ -1016,9 +1085,44 @@ continuity checks (deaths, who has met, timeline) there are:
   time with no false alarms on that model; re-measure with
   `tools/knowledge_eval.py` after changing the `knowledge` agent's model (see
   ROADMAP.md, Measurements). A `review_checks` list that predates it and names
-  only the other three leaves it off).
+  only the other three leaves it off);
+  `canon` (opt-in: name it in the list. Does the chapter contradict a firm
+  fact of *your brief*: who did
+  what, a time, a count, a relationship, the hidden truth? The facts are
+  listed once from the master seed, each with a quote that must be in it,
+  and saved with the story bible; then each chapter gets one narrow question
+  per fact it touches (a shared name or two distinctive words; every such
+  fact, not the top few: a cap let long facts crowd out short ones),
+  run as the `knowledge` agent with the chapter first in the prompt so a
+  server with prompt caching reads it once. The model first says what the
+  chapter shows about the fact (counting nights, adding up people), then
+  answers. A "yes" needs a quote that is really in the chapter and a second,
+  stricter call that checks the first answer's reason against the whole
+  chapter; at most
+  three per chapter. The chapter review had missed every such error on a
+  test mystery: it reads the brief only as background. Every fact's fate
+  (never asked and why, answered no, a "yes" whose quote was not in the
+  chapter or that the second look dropped, a contradiction) is written to
+  `interim/canon_review_chapter_NN.md` (and `canon_rereview_rK_...` for a
+  revision's re-review), so a contradiction it missed can be traced. A
+  re-review reuses the answer for a fact none of whose sentences (those
+  sharing a word with it) the revision changed; an unreadable answer is
+  always asked again. Off by default because it has not yet paid its way:
+  on a test mystery it cost about 2.5 minutes a chapter on a local model and
+  confirmed nothing in chapters 4-8, while the whole-book read (`final_read`)
+  found the same muddled death night and more, once; it did catch chapter
+  1's wrong night in a replay).
   Findings feed the same bounded revise loop; for an outline gap the reviser
   adds the missing beat as a short passage.
+- **Revisions as sentence edits** (`book.revision_mode: edits`, the
+  default): the reviser returns `{find, replace}` edits and code applies each
+  one only where its `find` is in the chapter exactly once (quotes, dashes
+  and spacing folded), so text no edit names cannot change. Rewriting the
+  whole chapter to fix three findings left 7 of 8 chapters of a test book
+  worse; the same model applied 7 of 7 sentence corrections cleanly. A
+  length finding still needs a rewrite, and so does a round whose edits
+  cannot be placed (`diff_chapter_NN.md` says which). `rewrite` restores the
+  old behaviour.
 - **Judging a revision**: a revision (or polish) is kept only if it does not
   make the chapter worse by *severity*, not by a raw count of findings. A
   continuity error weighs 5, a missed outline beat or broken constraint 3, a
@@ -1069,6 +1173,44 @@ continuity checks (deaths, who has met, timeline) there are:
   or more words already used twice in earlier chapters is reported and the
   reviser rewords it; `lint_report.md` also lists phrases repeated across the
   whole book. Character names and function words don't count.
+  The same option turns on the **recurring-gesture** check: a tic like
+  "neither of them said anything" or "put his hand in his pocket" changes
+  its person and pronoun, so it escapes the exact match. From chapter 3 on, a
+  4-word phrase with someone in it (names and pronouns normalised, plurals
+  folded) that two or more earlier chapters also used is reported to the
+  reviser, at most five per chapter. Places the book keeps returning to ("at
+  the west end") are not gestures. On an 8-chapter test book it found the
+  tics the whole-book read complained about and nothing else.
+- **Voice-sample echo**: each character's voice sample in the story bible
+  shows how they talk, but writers lift it word for word, and a sample can
+  hold a fact the author has since changed (a test book's policeman kept
+  saying "two hundred and forty people" after the island was cut to six). A
+  run of six or more words copied from a sample (three of them content
+  words) is a `voice_echo` finding the reviser rewrites. The architect is
+  also asked to keep facts out of the samples, and the prompts label them
+  "how they talk; never quote it".
+- **Story calendar**: the extractor records every date, clock time, age and
+  duration a chapter states (`calendar` in the story state; a value whose
+  quote is not in the chapter is dropped). The first value stated for a
+  subject stands, the writer sees the calendar in its STORY FACTS, and a later
+  chapter that states a different value for the same subject is a `calendar`
+  lint finding decided in code ("completion on the 31st of August" against
+  "complete in October", "forty years" against "nine year", 8:10 against
+  9:10). Values in different units ("two weeks", "fourteen days") are not
+  compared, and the finding clears when a revision fixes the value. Within
+  one chapter, the same subject given two values is a finding too, and so
+  is a **clock that runs backwards**: the extractor lists the times of day
+  the chapter's present action reaches (with a day number and a quote), and
+  a later passage of the same day more than half an hour and at most six
+  hours earlier than the one before it is a `clock` finding. A time without
+  am/pm is read on a 12-hour dial; memories and schedules are not listed.
+- **Set-ups and pay-offs** (`shared/setups.py`): the extractor records up
+  to three details each chapter plants for later (a clue, an object, a test
+  someone could try, a promise; with a quote that must be in the chapter)
+  and which of the set-ups still open it uses, by number. The last third of
+  the book (at least the last two chapters) is told which are still
+  waiting; the last chapter is asked to use or close each one. Those never
+  used are listed in `lint_report.md` under "Set-ups never paid off".
 - **Scene checks** (`shared/scene_checks.py`, always on): two outline facts
   a reviewer let through, checked in code. *Who is in the chapter*: when the
   outline lists a chapter's people ("Couples: Angela & Pete visiting Stuart &
@@ -1087,7 +1229,11 @@ continuity checks (deaths, who has met, timeline) there are:
   returns to (measured on 26B Gemma-family finetunes: "coil of", "fullness",
   "reclamation", "devastatingly"); `max_hedges_per_1000` catches vague
   narration ("seemed to", "a sense of"); `min_sentence_cv` catches metronomic
-  sentence rhythm; `pov` and `tense` catch a chapter that slips out of the
+  sentence rhythm; `max_slop_index` catches stock phrases at a weighted rate
+  per 1000 words (the EQ-bench slop lists, MIT: single words, bigrams and
+  trigrams), and `max_staccato_index` catches clipped fragments (short
+  sentences and paragraphs per 1000 characters, dialogue ignored); `pov` and
+  `tense` catch a chapter that slips out of the
   book's person or tense; both judge the narration only (quoted dialogue and
   *italic thoughts* are left out, since characters speak in the first person
   and present tense). Books are narrated in the **third person** by default,
@@ -1103,7 +1249,58 @@ continuity checks (deaths, who has met, timeline) there are:
   advisory (severity 1-2), the reviser is
   told exactly what to change, and the polish guard still keeps whichever
   version measures better. `tools/style_eval.py` measures the same numbers on a
-  model before you pick thresholds.
+  model before you pick thresholds. On 57 finished chapters from this repo's
+  runs, staccato had a median of 2.8 with a 90th percentile of 6.5 per 1000
+  characters, and `max_staccato_index: 6` flags roughly the worst sixth of
+  chapters, the useful level for an advisory finding. Slop is matched as
+  EQ-bench builds its lists (bigrams and trigrams with stopwords removed); on
+  34 later chapters it had a median of 7.6 and a 90th percentile of 18.3 per
+  1000 words, and `max_slop_index: 30` keeps the earlier calibration (25,
+  measured before that fix, which scores about 1.26x higher) for the visibly
+  slop-heavy chapters.
+- **Whole-book read** (`book.final_read`, on by default): after the last
+  chapter is edited, one call reads the whole book (or consecutive parts of it
+  when it exceeds the model's context, then combines those reports) and writes
+  `interim/final_read.md`: the arc, pacing, whether each character's change is
+  earned, unresolved or contradicted threads, repeated beats, and whether the
+  ending lands. By default it is report-only and never rewrites a chapter, and the report
+  is saved in `state/` so a resume does not pay for it again.
+- **Acting on the whole-book report** (`book.final_read_fixes: N`, default 0):
+  the report's findings that one chapter can fix (a repeated beat, an unearned
+  change, a thread left hanging) become at most N instructions, each carried
+  out like `--rework`; two for the same chapter are made in one rework (the
+  worst problems are often all in the ending). Unlike an author's own rework,
+  these are held to the revision rules: a reply that truncates the chapter,
+  garbles words or names someone the book never mentions is refused and the
+  chapter kept. The plan and each outcome are saved with the report, so a
+  resume never applies a fix twice; `interim/final_read_fixes.md` lists them.
+- **Genre profiles** (`book.genre_profile`): one of `children`,
+  `middle_grade`, `romance`, `erotica`, `mystery`, `thriller` (data in
+  `shared/genre_profiles.json`). A profile sets the seed review's
+  scene-length rule of thumb (a picture book's scenes run 100-500 words, so
+  a short book is not called "too short") and the questions it asks unless the brief settles them
+  (reading age, heat level, the romance's ending, a mystery's fair-play
+  clues), appends the genre's conventions to the writer, reviser and reviewer
+  prompts (taking precedence over the general Economy guidance, but not over
+  the author's own notes), and defaults `min_chapters`, `max_chapters`,
+  `words_per_chapter` and a few `book.style` rules; anything `config.yaml`
+  sets wins. Unset, every prompt is unchanged. The seed review prints a
+  suggestion when the brief names a genre or audience.
+- **Narrator's voice**: in a book whose point of view changes, the chapter's
+  narrator (the outline's `pov`, which the planner fills in for a multi-POV
+  book, or a summary that says "Nell's POV" / "POV: Nell") gets their own
+  voice sample from the story bible in the chapter prompt.
+- **Atomic fact-check claims**: with web fact-checking on, each claim the
+  researcher proposes is one checkable fact; a compound one ("glazed with
+  replaceable panes, with toughened or safety glass options") is cut back
+  to its first fact before it is searched, since a verifier can rarely
+  settle a compound claim and answers "unclear".
+- **Recheck** (`--recheck`): re-runs the enabled review checks on the saved
+  chapters without re-drafting, revising or overwriting the run's own review
+  files: per-chapter reports go to `recheck_chapter_NN.md`, the summary to
+  `recheck_report.md`. This is how a check is tuned against a real book: change
+  the prompt or model, run `--recheck`, and compare the findings (the
+  knowledge-check work in ROADMAP.md was measured this way).
 - **Edit diffs**: `output/interim/diff_chapter_NN.md` shows, per chapter, the
   sentence-level diff from draft to final, the lint findings it started with and
   every decision the editor took (revision accepted or rejected and why, polish
@@ -1133,7 +1330,12 @@ continuity checks (deaths, who has met, timeline) there are:
   one) a table of LLM calls, prompt and output tokens, minutes and output
   tokens/s per agent, plus time per phase, is printed and saved to
   `output/interim/run_stats.md` and `run_stats.json`. If the server doesn't
-  report token usage the report says so rather than inventing numbers.
+  report token usage, those calls stay out of the table and the report gives
+  a labelled estimate from the text length instead (characters per token
+  calibrated on calls that did report usage, 3.5 until then).
+- **Reproducible runs** (`llm.seed`, or `agents.<name>.seed`): a fixed
+  sampling seed sent with every request, for servers that honour it
+  (llama.cpp, vLLM; OpenAI as best effort). Only sent when set.
 - **Log file**: everything printed, including tracebacks, is also written to
   `output/logs/run-<time>.log` (`output.log: false` turns it off).
 - **Streaming** (`llm.stream: true`): replies are streamed, a progress line
@@ -1146,10 +1348,13 @@ continuity checks (deaths, who has met, timeline) there are:
   agent, when a prompt reaches 90% of the window (characters per token is
   calibrated from the usage the server reports). A context-overflow error from
   the server also gets a hint pointing at `book.summary_window`.
-- **JSON mode** (`llm.json_mode: true`): the calls that return a JSON object
-  (architect, extractor, reviewer, chapter-count suggestion, verdict check) ask
-  the server to enforce it. Array replies and prose are never constrained. If
-  the server rejects it, the run carries on without it.
+- **JSON mode** (`llm.json_mode: true`): every call that returns JSON
+  (architect, planner, extractor, reviewer, chapter-count suggestion, fact-check
+  claims and verdicts) asks the server to enforce it. A JSON-object grammar
+  cannot produce an array, so list replies are asked for wrapped in an object
+  (`{"chapters": [...]}`, `{"claims": [...]}`, `{"verdicts": [...]}`); a bare
+  array is still read. Prose is never constrained. If the server rejects it,
+  the run carries on without it.
 - **Sampler controls** (`llm.sampling`): extra sampler fields (`min_p`, `top_k`,
   `top_p`, `repeat_penalty`, `repeat_last_n`, the `dry_*` family, `xtc_*`,
   `typ_p`, `dynatemp_*`) sent **verbatim** on prose requests. They are not
@@ -1345,11 +1550,12 @@ tools/run-small-model.sh -d`, then `status` / `stop`. It needs `llama-server` on
 ## Development
 
 ```bash
-uv run pytest
+uv run pytest                 # offline: no model, network or Docker
+uv run pytest --cov           # with coverage; CI fails under the floor in pyproject.toml
 ```
 
-The tests cover the pure parsing helpers (JSON extraction, LLM output cleanup,
-seed-outline extraction) — no model required.
+CI runs ruff, checks that `uv.lock` matches `pyproject.toml` (`uv lock
+--check`), and runs the tests with a coverage floor on Python 3.11-3.13.
 
 ## Troubleshooting
 

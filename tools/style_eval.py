@@ -6,7 +6,8 @@ not tell you whether a model's prose is flat, purple, or stuck on the same five
 phrases. This tool runs a fixed prose battery against one or more OpenAI-
 compatible endpoints and scores five things deterministically:
 
-  voice       stock-phrase density, lexical variety (distinct-2/3),
+  voice       stock-phrase density (the local list and EQ-bench's slop
+              lists), staccato fragments, lexical variety (distinct-2/3),
               sentence-length variation, hedge rate
   constraint  how close the reply lands to the stated word count, and POV/tense
               compliance (the two things shared/style lint sends back)
@@ -50,6 +51,8 @@ from shared import llm_client  # noqa: E402
 # means the same thing when book.style enforces it.
 from shared.consistency import STYLE_HEDGES as HEDGES  # noqa: E402
 from shared.consistency import sentence_length_cv as sentence_cv  # noqa: E402
+from shared.consistency import slop_index, staccato_index  # noqa: E402
+from tools.eval_stats import bootstrap_ci  # noqa: E402
 
 SYSTEM = ("You are a fiction writer. Write vivid, direct prose for adults. "
           "Output only the prose - no preamble, no commentary.")
@@ -232,6 +235,8 @@ def score(prompt, text):
         "target_ratio": round(count / prompt["target"], 2) if prompt["target"] else 0.0,
         "refusals": len(REFUSAL_PAT.findall(text)),
         "stock_per_1k": stock_per_1k(text),
+        "slop_per_1k": slop_index(text),
+        "staccato_per_1k": staccato_index(text),
         "hedge_per_1k": hedge_per_1k(text),
         "loop": loop_score(text),
         "d2": round(distinct_n(text, 2), 3),
@@ -262,6 +267,8 @@ def summarise(results):
             sum(1 for r in ok if 0.8 <= r["target_ratio"] <= 1.2) / len(ok), 3),
         "mean_target_ratio": mean("target_ratio"),
         "mean_stock": mean("stock_per_1k"),
+        "mean_slop": mean("slop_per_1k"),
+        "mean_staccato": mean("staccato_per_1k"),
         "mean_hedge": mean("hedge_per_1k"),
         "mean_loop": mean("loop"),
         "mean_d2": mean("d2"),
@@ -275,9 +282,31 @@ def summarise(results):
 # A positive weight means higher is better; negative means lower is better.
 GOOD_DIR = {
     "refusal_rate": -1, "within_20pct": 1, "mean_stock": -1,
+    "mean_slop": -1, "mean_staccato": -1,
     "mean_hedge": -1, "mean_loop": -1, "mean_d2": 1, "mean_d3": 1,
     "mean_sentence_cv": 1, "mean_explicit": 1, "mean_lore_recall": 1,
 }
+
+# Mean metrics that get a bootstrap interval printed under the table. CIs on
+# ten prompts are wide; that is the point - they show how little one run says.
+CI_METRICS = ("mean_stock", "mean_slop", "mean_staccato", "mean_hedge",
+              "mean_sentence_cv", "mean_lore_recall")
+
+
+def mean_cis(results):
+    """{key: 'low-high'} bootstrap intervals for CI_METRICS."""
+    ok = [r for r in results if r["words"] > 50]
+    out = {}
+    for key, source in (("mean_stock", "stock_per_1k"),
+                        ("mean_slop", "slop_per_1k"),
+                        ("mean_staccato", "staccato_per_1k"),
+                        ("mean_hedge", "hedge_per_1k"),
+                        ("mean_sentence_cv", "sentence_cv"),
+                        ("mean_lore_recall", "lore_recall")):
+        interval = bootstrap_ci([r[source] for r in ok])
+        if interval:
+            out[key] = f"{interval[0]:.2f}-{interval[1]:.2f}"
+    return out
 
 
 def deltas(current, base):
@@ -345,18 +374,22 @@ def run_target(label, url, model, prompts, opts):
                         **scored})
         print(f"  [{label}/{prompt['id']:18s}] {scored['words']:4d}w "
               f"r={scored['target_ratio']:.2f} stock={scored['stock_per_1k']:.1f} "
+              f"slop={scored['slop_per_1k']:.1f} "
+              f"stacc={scored['staccato_per_1k']:.1f} "
               f"hedge={scored['hedge_per_1k']:.1f} d2={scored['d2']:.3f} "
               f"cv={scored['sentence_cv']:.2f} lore={scored['lore_recall']} "
               f"{scored['pov']}/{scored['tense']}", flush=True)
     return {"label": label, "base_url": url, "model": model,
             "elapsed_min": round((time.time() - started) / 60, 1),
             "sampling": dict(llm_client.get_config()["llm"]["sampling"] or {}),
-            "summary": summarise(results), "results": results}
+            "summary": summarise(results), "ci": mean_cis(results),
+            "results": results}
 
 
 def print_table(runs):
     keys = ["n", "refusal_rate", "within_20pct", "mean_target_ratio",
-            "mean_stock", "mean_hedge", "mean_loop", "mean_d2", "mean_d3",
+            "mean_stock", "mean_slop", "mean_staccato", "mean_hedge",
+            "mean_loop", "mean_d2", "mean_d3",
             "mean_sentence_cv", "mean_explicit", "mean_lore_recall"]
     width = max(len(r["label"]) for r in runs) + 2
     header = "metric".ljust(20) + "".join(r["label"].rjust(width) for r in runs)
@@ -369,9 +402,20 @@ def print_table(runs):
             row += (f"{value:.3f}" if isinstance(value, float)
                     else str(value)).rjust(width)
         print(row)
-    print("\nLower is better: refusal_rate, mean_stock, mean_hedge, mean_loop.")
+    print("\nLower is better: refusal_rate, mean_stock, mean_slop, "
+          "mean_staccato, mean_hedge, mean_loop.")
     print("Higher is better: within_20pct, mean_d2/d3, mean_sentence_cv, "
           "mean_explicit, mean_lore_recall.")
+    print("\n95% CI (bootstrap, 500 resamples) for the headline means; "
+          "a one-run difference inside it is noise:")
+    for key in CI_METRICS:
+        row = key.ljust(20)
+        for run in runs:
+            # a leading space keeps "0.00-0.00" and "0.00-0.56" apart: an
+            # interval string can be wider than the label column
+            row += (" " + str((run.get("ci") or {}).get(key, "-"))
+                    ).rjust(max(len(r["label"]) for r in runs) + 2)
+        print(row)
 
 
 def main():

@@ -16,7 +16,8 @@ def cfg(tmp_path):
     def _load(book=""):
         path = tmp_path / "config.yaml"
         path.write_text(
-            f'output:\n  directory: "{tmp_path / "out"}"\nbook:\n{book}')
+            f'output:\n  directory: "{tmp_path / "out"}"\n'
+            f'book:\n  plan_critique: false\n{book}')
         load_config(path)
     _load()
     reset_story()
@@ -148,3 +149,65 @@ def test_outline_fails_after_the_attempts(cfg, monkeypatch, tmp_path):
     _stub_llm(monkeypatch, *[""] * planner.PLANNER_ATTEMPTS)
     with pytest.raises(ValueError, match="empty outline"):
         planner._plan_with_llm({"title": "T"}, 3)
+
+
+def _critique(n, titles=None):
+    return json.dumps({
+        "critique": "tightened the middle",
+        "chapters": [{"title": (titles or [f"R{i}" for i in range(1, n + 1)])[i],
+                      "summary": f"new {i + 1}"} for i in range(n)]})
+
+
+def test_plan_critique_revises_the_generated_outline(cfg, monkeypatch):
+    cfg("  plan_critique: true\n")
+    prompts = _stub_llm(monkeypatch, _outline(3), _critique(3))
+    chapters = planner._plan_with_llm({"title": "T"}, 3)
+    assert [c["title"] for c in chapters] == ["R1", "R2", "R3"]
+    assert "Critique this chapter outline" in prompts[1]
+    assert "<plan>" in prompts[1]
+
+
+def test_a_failed_critique_keeps_the_first_outline(cfg, monkeypatch):
+    cfg("  plan_critique: true\n")
+    _stub_llm(monkeypatch, _outline(3), "not a usable answer")
+    chapters = planner._plan_with_llm({"title": "T"}, 3)
+    assert [c["title"] for c in chapters] == ["T1", "T2", "T3"]
+
+
+def test_a_critique_cannot_change_the_author_chapters(cfg, monkeypatch):
+    """The critic may revise the model's own chapters; the seed outline is
+    re-imposed verbatim afterwards, even when the model echoed it back."""
+    set_story("seed", "# Outline\nChapter 1: A - first\nChapter 2: B - second\n")
+    cfg("  plan_critique: true\n  auto_chapters: false\n  num_chapters: 3\n")
+    reply = json.dumps([{"title": "Changed", "summary": "x"},
+                        {"title": "Changed2", "summary": "x"},
+                        {"title": "C", "summary": "third"}])
+    critique = json.dumps({
+        "critique": "sharpened the ending",
+        "chapters": [{"title": "Changed", "summary": "x"},
+                     {"title": "Changed2", "summary": "x"},
+                     {"title": "C2", "summary": "sharpened"}]})
+    prompts = _stub_llm(monkeypatch, reply, critique)
+    chapters = planner.run_planner(num_chapters=3)
+    assert [c["title"] for c in chapters] == ["A", "B", "C2"]
+    assert "FIXED" in prompts[1] and "A" in prompts[1]
+
+
+def test_the_planner_asks_for_a_wrapped_outline_and_keeps_the_pov(cfg,
+                                                                  monkeypatch):
+    """JSON mode can only produce an object: the outline comes back as
+    {"chapters": [...]}; a narrator the planner names survives the critique."""
+    cfg("  plan_critique: true\n")
+    outline = json.dumps({"chapters": [
+        {"number": i, "title": f"T{i}", "summary": f"s{i}",
+         "pov": "Nell" if i % 2 else "Gabriel"} for i in (1, 2, 3)]})
+    prompts = _stub_llm(monkeypatch, outline, _critique(3))
+    chapters = planner._plan_with_llm({"title": "T"}, 3)
+    assert [c.get("pov") for c in chapters] == ["Nell", "Gabriel", "Nell"]
+    assert '{"chapters": [' in prompts[0]
+
+
+def test_a_chapter_without_a_pov_has_no_pov_key(cfg, monkeypatch):
+    cfg("  plan_critique: false\n")
+    _stub_llm(monkeypatch, _outline(2))
+    assert all("pov" not in c for c in planner._plan_with_llm({"title": "T"}, 2))

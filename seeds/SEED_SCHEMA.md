@@ -103,8 +103,11 @@ the description.
   deaths, meetings and relationships under one name. Common short forms
   (Liz/Beth for Elizabeth, Bob for Robert, Stu for Stuart, ...) are
   recognised without being declared.
-- **Names must be bold** (`**Name**`) to be captured; a plain `- Aria - ...`
-  line is ignored by the deterministic parser.
+- **Make names bold** (`**Name**`). A section with no bold name at all is
+  read as plain `- Name: description` / `- Name - description` bullets (a
+  name of one to four capitalised words); mixed with bold names, a plain
+  bullet stays part of the previous character's description. The MCP
+  server's `check_seed` tool shows which characters were read.
 
 ## Constraints
 
@@ -169,9 +172,14 @@ Rules, in order of application:
    `[bullet] [**]Chapter N[**] [:|-|–|—] Title [ - Summary]` becomes a
    chapter. Title and summary split on the *first* of ` - `, ` — `, ` — `,
    or `: `. Everything after the number is kept verbatim in the title, so
-   annotations like `(Stuart POV, heat 2)` survive.
+   annotations like `(Stuart POV, heat 2)` survive. A POV named this way
+   (`(Stuart POV)`, `Stuart's POV`, `POV: Stuart`), in the title or the
+   summary, gives that chapter's prompt the narrator's own voice sample from
+   the story bible.
 2. **Parts** — `###`+ headings inside the outline become `part` labels
-   attached to the following chapters.
+   attached to the following chapters, unless the heading is itself a
+   chapter line (`### Chapter 1: Broken Panes`): then it is that chapter, and
+   the lines under it are its summary.
 3. **Bare-bullet mode** — if the section contains *no* `Chapter N:` lines at
    all, plain bullets (`- Title - Summary`) are treated as chapters.
 4. **Fold-in beats & wrapped summaries** — any other non-blank line is
