@@ -21,7 +21,8 @@ from agents.planner import run_planner
 from agents.seed_review import run_seed_review
 from agents.researcher import run_researcher
 from agents.writer import refresh_state, run_writer
-from agents.editor import finalize_book, run_editor, save_book
+from agents.editor import (finalize_book, midpoint_after, midpoint_read,
+                           run_editor, save_book)
 from agents.reviewer import recheck_book
 from agents.rework import load_request as load_rework_request, rework_chapter
 from shared import envfile, llm_client, runlog, web_search, webanswer
@@ -178,6 +179,8 @@ def _hydrate_resume(state):
         set_story("chapter_notes", dict(state["chapter_notes"]))
     if state.get("final_read"):
         set_story("final_read", dict(state["final_read"]))
+    if state.get("midpoint_read"):
+        set_story("midpoint_read", dict(state["midpoint_read"]))
 
 
 @contextlib.contextmanager
@@ -230,10 +233,16 @@ def run_interleaved(upto=None):
     upto: stop after this chapter (--stop-after): the next one is not begun.
     """
     chapters = get_story("chapters")
+    halfway = midpoint_after(chapters)
     for chapter in chapters:
         n = chapter["number"]
         if upto is not None and n > upto:
             break
+        if halfway is not None and n > halfway and n not in (
+                get_story("final") or {}):
+            # the first half is done: read it once before building on it
+            # (saved, so a resume does not read again)
+            midpoint_read(get_story("final") or {}, halfway)
         print(f"\n[PIPELINE] Chapter {n}/{len(chapters)}: {chapter['title']}")
         run_writer(only=n)
         if not (get_story("drafts") or {}).get(n):

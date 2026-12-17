@@ -968,6 +968,7 @@ output/interim/
 ├── lint_report.md        # final deterministic lint across the book
 ├── final_read.md         # whole-book report: arc, pacing, unresolved threads
 ├── final_read_fixes.md   # the chapter fixes taken from it (book.final_read_fixes)
+├── midpoint_read.md      # the halfway read: settled facts + fixes (book.midpoint_read)
 ├── recheck_chapter_NN.md # --recheck re-reviews (the run's own stay intact)
 ├── recheck_report.md     # --recheck summary
 ├── rework_chapter_NN.md  # --rework's result (kept even when refused)
@@ -1009,7 +1010,7 @@ optional. A misspelled key is reported at startup, and so is a value of the
 wrong type (`revision_rounds: two`, `stream: "maybe"`): it falls back to its
 default with a `[CONFIG]` warning instead of crashing the run later. Keys:
 
-- **book**: `auto_chapters`/`min_chapters`/`max_chapters` (LLM-suggested chapter count and its clamp), `num_chapters` (fallback), `words_per_chapter` (target length), `word_count_tolerance` (enforced minimum as a fraction of the target — short chapters are lint findings and get sent back for substantive expansion, never padding), `extra_length_rounds` (additional revision rounds granted for length only, while each round still adds ≥15%), `max_length_ratio` (chapters over this multiple of the target get one tightening pass; 0 = never; see [Review quality](#review-quality)), `revision_rounds` (review/revise passes per chapter; 0 disables revision), `redraft_on_rejection` (when a revision makes a chapter worse, drop the timeline/constraint findings its outline itself calls for, then write the chapter once afresh and keep it only if it has fewer problems; see [Review quality](#review-quality)), `summary_window` (how many recent chapter summaries the writer/reviewer see in full; older ones are cut to a sentence), `review_as_you_go` (see [Review as you go](#review-as-you-go)), `plan_critique` (one reflection pass over the generated outline), `final_read` (the whole-book report after the last edit) and `final_read_fixes` (how many chapter reworks that report may make; 0 = report only), `genre_profile` (a genre's conventions for the seed review, writer and reviewer; see [Review quality](#review-quality)), `review_checks` (default every check but the opt-in `canon`), `revision_mode` and `repetition_lint` (see [Review quality](#review-quality)), `name_lint_ignore` (words the name-typo lint must never flag), `extraction_checks` (see [Review quality](#review-quality)), `style` (deterministic style lint: banned stock phrases, slop and staccato density, hedging, flat rhythm, POV/tense slips, British spelling; see [Review quality](#review-quality))
+- **book**: `auto_chapters`/`min_chapters`/`max_chapters` (LLM-suggested chapter count and its clamp), `num_chapters` (fallback), `words_per_chapter` (target length), `word_count_tolerance` (enforced minimum as a fraction of the target — short chapters are lint findings and get sent back for substantive expansion, never padding), `extra_length_rounds` (additional revision rounds granted for length only, while each round still adds ≥15%), `max_length_ratio` (chapters over this multiple of the target get one tightening pass; 0 = never; see [Review quality](#review-quality)), `revision_rounds` (review/revise passes per chapter; 0 disables revision), `redraft_on_rejection` (when a revision makes a chapter worse, drop the timeline/constraint findings its outline itself calls for, then write the chapter once afresh and keep it only if it has fewer problems; see [Review quality](#review-quality)), `summary_window` (how many recent chapter summaries the writer/reviewer see in full; older ones are cut to a sentence), `review_as_you_go` (see [Review as you go](#review-as-you-go)), `plan_critique` (one reflection pass over the generated outline), `final_read` (the whole-book report after the last edit) and `final_read_fixes` (how many chapter reworks that report may make; default 2, 0 = report only), `midpoint_read` (with review as you go, read the first half once for its settled facts and contradictions; see [Review quality](#review-quality)), `genre_profile` (a genre's conventions for the seed review, writer and reviewer; see [Review quality](#review-quality)), `review_checks` (default every check but the opt-in `canon`), `review_passes`, `revision_mode` and `repetition_lint` (see [Review quality](#review-quality)), `name_lint_ignore` (words the name-typo lint must never flag), `extraction_checks` (see [Review quality](#review-quality)), `style` (deterministic style lint: banned stock phrases, slop and staccato density, hedging, flat rhythm, POV/tense slips, British spelling; see [Review quality](#review-quality))
 - **llm**: `base_url`, `api_key` (`""`, plain value, or `env:VAR`; `LLM_API_KEY` env var is the fallback), `model`, `timeout` (per request), `retries` (with backoff), `max_tokens` (optional per-request cap; replies cut off by a length limit are continued automatically), `endpoint_wait` (seconds to wait for a downed/reloading server before aborting a phase), `reasoning_effort` (`""`, `low`, `medium`, `high`, `xhigh` = the maximum; `medium` is Qwen3.8-only and Qwen4 rejects it; sent as `chat_template_kwargs.reasoning_effort` for Qwen3.8-style thinking models. When set, the researcher, extractor and reviewer default to `low`; the other stages use the value as set. Empty sends no thinking controls to anyone), `enable_thinking` (`true`/`false`; sent as `chat_template_kwargs.enable_thinking` when set; reportedly unsupported on Qwen3.8), `stream`, `stream_max_seconds`, `json_mode`, `context_window` and `seed` (see [Observability](#observability)), `sampling` (extra sampler fields sent verbatim; llama.cpp/Ollama only, see [Observability](#observability))
 - **agents**: per-agent `model` (default `llm.model`; each must exist on the same server and is checked at startup), `reasoning_effort` / `enable_thinking` / `max_tokens` / `sampling` / `seed` (override the `llm.*` value; an empty `reasoning_effort:` sends nothing for that agent). The researcher, extractor, verifier and reviewer, which only produce short structured replies, have a built-in output ceiling (6000 / 6000 / 2000 / 8000 tokens; the `knowledge` check 6000) unless you set `max_tokens`: a model that loops while writing JSON otherwise never stops and `temperature` for `seed_reviewer` (the seed review), `architect`, `planner`, `researcher`, `verifier` (judging search results and the second check), `writer`, `extractor` (per-chapter JSON continuity extraction), `reviewer`, `knowledge` (the secret-knowledge check), `editor` — only sent when set; otherwise the server/model default applies — and `enabled` for `researcher`/`reviewer`/`editor` (disable them to speed things up)
 - **Endpoint variables**: `BOOKWRITER_LLM_BASE_URL` and `BOOKWRITER_SEARXNG_URL`, when set, replace `llm.base_url` and `web_search.searxng_url` for every run, CLI and web GUI alike (`load_config` prints a `[CONFIG]` line saying so). Where the servers are is a fact about the machine, not the book. Example: a SearXNG container on a Docker network publishes no port, so on the host run `BOOKWRITER_SEARXNG_URL=http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' searxng):8080 uv run main.py --seed ...`. The CLI also reads `.env` next to `main.py` (the file `docker compose` reads), so API keys such as `TINYFISH_API_KEY`, `PARALLEL_API_KEY` and `LLM_API_KEY` put there once work for both; variables already in the environment win, and only names, never values, are printed. An endpoint variable in `.env` whose host does not resolve on the host (`host.docker.internal`, a compose service name like `searxng`) is skipped for the CLI with a `[CONFIG]` line, and `config.yaml`'s address is used. An address that works on both sides, such as the SearXNG container's IP on its Docker network, serves the CLI and the container alike. `.env` is in `.dockerignore`, so keys are never baked into the image.
@@ -1066,8 +1067,20 @@ continuity checks (deaths, who has met, timeline) there are:
   an earlier revision round of the same chapter was kept and lowered its
   score: that chapter is improving, not failing (on a test mystery 6 of 7
   such re-drafts were refused, and the one kept threw away two rounds of
-  accepted edits for one point).
+  accepted edits for one point). Real places (`shared/place_names.json`:
+  Inverness, the Clyde, Edinburgh...) are not "names the story never used"
+  in a re-draft or a whole-book fix: four of those refusals were for them.
+  The polish stays strict. The name-typo lint no longer flags a word that is
+  only ever said on its own at the start of a line ('"Grand," he said' is
+  not a misspelled Grant).
 
+- **Two reads for the first review** (`book.review_passes`, default 2): a
+  chapter's first review asks the reviewer twice and merges the lists (an
+  issue quoting a passage the first read already covered, or a second
+  unquoted outline gap, is not added). The re-reviews of a test run found
+  1-3 problems the first review had missed in nearly every revision round;
+  the second read costs one reviewer call per chapter. Re-reviews of a
+  revision read once.
 - **Reviewer checks** (`book.review_checks`, default the first four; `canon`
   is opt-in):
   `continuity`; `outline` (does the chapter deliver the beats its outline entry
@@ -1107,7 +1120,9 @@ continuity checks (deaths, who has met, timeline) there are:
   revision's re-review), so a contradiction it missed can be traced. A
   re-review reuses the answer for a fact none of whose sentences (those
   sharing a word with it) the revision changed; an unreadable answer is
-  always asked again. Off by default because it has not yet paid its way:
+  always asked again. A fact one chapter contradicts is not asked of later
+  chapters (they usually follow that chapter; the fix belongs where it
+  broke) until that chapter's next check finds it fixed. Off by default because it has not yet paid its way:
   on a test mystery it cost about 2.5 minutes a chapter on a local model and
   confirmed nothing in chapters 4-8, while the whole-book read (`final_read`)
   found the same muddled death night and more, once; it did catch chapter
@@ -1204,6 +1219,28 @@ continuity checks (deaths, who has met, timeline) there are:
   a later passage of the same day more than half an hour and at most six
   hours earlier than the one before it is a `clock` finding. A time without
   am/pm is read on a 12-hour dial; memories and schedules are not listed.
+  An age the extractor gives a character that contradicts the bible's age,
+  from a quote that never names them, is dropped (a run recorded the
+  victim's seventy years as his neighbour's son's age).
+- **Story days**: the extractor also records the day each chapter opens on:
+  how many days after the previous chapter (0 the same day, 1 the next), and
+  the weekday or date only when the chapter names it, with a quote. Code
+  counts the days from chapter 1 and checks that each named weekday and date
+  fits the count since an earlier chapter that named one (a `story_day`
+  finding: "it opens 3 day(s) after Ch4, which was Wednesday, so it should
+  be Saturday"). A flashback or an unknown gap starts a fresh count. The
+  writer and reviewer see the days so far in STORY FACTS, and
+  `lint_report.md` lists them. Prompted by a test run whose whole-book read
+  found two chapters set on "Wednesday" two days apart, and the death night
+  given as the ninth and as the tenth; the calendar above saw neither.
+- **The halfway read** (`book.midpoint_read`, default on; review as you go
+  only, books of 4+ chapters): once the first half is edited, one call reads
+  it for the facts it has settled (days, times, who knows what) and the
+  contradictions between its chapters. The facts go to every later
+  chapter's writer and reviewer as SETTLED FACTS; up to two contradictions,
+  both passages quoted and checked in code, are fixed at once with strict
+  reworks (one per chapter). Saved in `state/` (a resume neither reads
+  again nor fixes twice) and written to `interim/midpoint_read.md`.
 - **Set-ups and pay-offs** (`shared/setups.py`): the extractor records up
   to three details each chapter plants for later (a clue, an object, a test
   someone could try, a promise; with a quote that must be in the chapter)
@@ -1263,9 +1300,11 @@ continuity checks (deaths, who has met, timeline) there are:
   when it exceeds the model's context, then combines those reports) and writes
   `interim/final_read.md`: the arc, pacing, whether each character's change is
   earned, unresolved or contradicted threads, repeated beats, and whether the
-  ending lands. By default it is report-only and never rewrites a chapter, and the report
-  is saved in `state/` so a resume does not pay for it again.
-- **Acting on the whole-book report** (`book.final_read_fixes: N`, default 0):
+  ending lands. The read itself rewrites nothing (up to two fixes taken from
+  it do, below), and the report is saved in `state/` so a resume does not pay
+  for it again.
+- **Acting on the whole-book report** (`book.final_read_fixes: N`, default 2;
+  0 = report only):
   the report's findings that one chapter can fix (a repeated beat, an unearned
   change, a thread left hanging) become at most N instructions, each carried
   out like `--rework`; two for the same chapter are made in one rework (the

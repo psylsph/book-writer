@@ -466,3 +466,37 @@ def test_the_read_budget_fits_a_small_context_window(tmp_path):
     _config(tmp_path)
     editor.get_config()["llm"]["context_window"] = 4096
     assert editor._final_read_budget() < 4096 * 3.5 * 0.6
+
+
+def test_the_first_review_reads_twice_and_merges(tmp_path, monkeypatch):
+    # run 20261216-180247-123c: the re-reviews found 1-3 problems the first
+    # review had missed in nearly every round
+    draft = ("Mara walked to the gate at noon. The ferry left at six. "
+             "Later the lamp was lit by Callum himself.")
+    _config(tmp_path, "  review_checks: [continuity, outline]\n")
+    a = {"type": "timeline", "description": 'At "The ferry left at six." '
+         "the ferry is early.", "fix": "f"}
+    same = {"type": "timeline", "description": 'Again "The ferry left at six" '
+            "is wrong.", "fix": "f"}
+    b = {"type": "continuity", "description": '"the lamp was lit by Callum '
+         'himself" but he is dead.', "fix": "f"}
+    gap = {"type": "outline_gap", "description": "The storm never comes.",
+           "fix": "f"}
+    replies = iter([{"verdict": "revise", "issues": [a, gap]},
+                    {"verdict": "revise", "issues": [same, b, gap]}])
+    calls = []
+    monkeypatch.setattr(reviewer, "generate_with_wait",
+                        lambda *x, **k: calls.append(1) or json.dumps(next(replies)))
+    verdict, issues = reviewer.review_chapter(1, "T", draft)
+    assert len(calls) == 2
+    assert [i["type"] for i in issues] == ["timeline", "outline_gap", "continuity"]
+    # a re-review reads once; an unreadable second read keeps the first
+    replies = iter([{"verdict": "pass", "issues": []}])
+    calls.clear()
+    reviewer.review_chapter(1, "T", draft, prefix="rereview_r1")
+    assert len(calls) == 1
+    replies = iter([{"verdict": "revise", "issues": [a]}, "junk"])
+    monkeypatch.setattr(reviewer, "generate_with_wait",
+                        lambda *x, **k: (lambda r: r if isinstance(r, str)
+                                         else json.dumps(r))(next(replies)))
+    assert reviewer.review_chapter(1, "T", draft)[1] == [a]

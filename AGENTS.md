@@ -60,8 +60,9 @@ shared/
   prompts.py       system prompts for every agent; with_bible() appends the bible
   story_state.py   chronology merge/render, name canonicalisation (pure)
   story_calendar.py dates/times/ages/durations per chapter, checked across chapters,
-                   and the clock within one chapter (pure)
+                   the clock within one chapter, and the day each chapter is set on (pure)
   setups.py        details planted for later and their pay-offs (pure)
+  place_names.json real places a re-draft may name without inventing anything (data)
   stale_facts.py   number facts a rework changed, and where the old ones remain (pure)
   genre.py         book.genre_profile: profiles in genre_profiles.json (data) feed the
                    seed review, writer/reviser/reviewer prompts and book defaults

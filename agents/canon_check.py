@@ -308,7 +308,16 @@ def check_chapter(number, draft, facts, prefix="review"):
     touching = {id(f) for f in relevant_facts(facts, draft,
                                               limit=len(facts or []))}
     issues, quotes, entries = [], set(), []
+    broken = STORY.setdefault("canon_broken", {})
     for fact in picked:
+        first = broken.get(fact["fact"])
+        if first is not None and first < number:
+            # run 20261216-203504-61f7: once chapter 1 broke the brief's
+            # night, every later chapter that followed chapter 1 "broke" it
+            # too; the fix belongs at the first chapter, not in every one
+            entries.append((fact, f"not asked: chapter {first} already "
+                            "contradicts it; fix it there"))
+            continue
         if len(issues) >= MAX_ISSUES_PER_CHAPTER:
             entries.append((fact, "not asked: the chapter already has "
                             f"{MAX_ISSUES_PER_CHAPTER} contradictions"))
@@ -318,8 +327,11 @@ def check_chapter(number, draft, facts, prefix="review"):
             how += " (same quote as an earlier fact; reported once)"
             found = None
         entries.append((fact, how))
+        if first == number and found is False:
+            del broken[fact["fact"]]            # fixed where it was broken
         if not found:
             continue
+        broken.setdefault(fact["fact"], number)
         quotes.add(found["quote"].lower())
         issues.append({
             "type": "canon",

@@ -384,3 +384,223 @@ def check_calendar_within(entries, text):
                               f'{second.get("quote") or ""}"). Make them agree.',
                 })
     return findings
+
+
+# ---- the story day of each chapter
+#
+# Run 20261216-203504-61f7's whole-book read found two chapters both set on
+# "Wednesday" with two days between them, and the death night given as
+# Sunday the ninth in one chapter and the tenth in another. The calendar
+# above saw none of it: its subjects are free text ("the day of this chapter
+# and the times of the light failure"), so two chapters rarely share one,
+# and nothing recorded which day a chapter is set on. The extractor now
+# gives each chapter's opening day (a weekday and date only when the
+# chapter names them, with the quote) and how many days after the previous
+# chapter it opens; code counts the days and checks weekdays and dates
+# against that count and against each other.
+
+DAY_FIELD = ('  "story_day": {"after_previous": 1, "weekday": "", "date": "", '
+             '"quote": "", "flashback": false},')
+DAY_RULE = (
+    '- story_day: the day this chapter OPENS on. after_previous: how many days '
+    'after the previous chapter ended it opens (0 the same day, 1 the next '
+    'day), judged from how the previous chapter ended (given below) and this '
+    'chapter\'s own cues ("this morning", "since yesterday evening", "two days '
+    'later"); null only if nothing lets you tell. weekday and date: only if '
+    'the chapter names the day it is set on ("It was Tuesday", "the morning '
+    'of the ninth"), with the exact words as quote; "" otherwise. Not dates '
+    'of other things (a ledger entry, a letter, a tide table). flashback: '
+    'true if the chapter is set before the previous one.')
+
+_ORDINALS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6,
+    "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10, "eleventh": 11,
+    "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+    "sixteenth": 16, "seventeenth": 17, "eighteenth": 18, "nineteenth": 19,
+    "twentieth": 20, "thirtieth": 30,
+}
+_MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _day_of_month(text):
+    """9 from "9 October", "the 9th", "the ninth", "twenty-first"."""
+    low = text.lower().replace("-", " ")
+    m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", low)
+    if m and 1 <= int(m.group(1)) <= 31:
+        return int(m.group(1))
+    m = re.search(r"\b(twenty|thirty)\s+(" + "|".join(_ORDINALS) + r")\b", low)
+    if m:
+        return (20 if m.group(1) == "twenty" else 30) + _ORDINALS[m.group(2)]
+    for word, n in _ORDINALS.items():
+        if re.search(rf"\b{word}\b", low):
+            return n
+    return None
+
+
+def parse_day(weekday, date):
+    """(weekday index 0-6 or None, (month 1-12 or None, day or None))."""
+    wd = None
+    for i, name in enumerate(_DAYS):
+        if re.search(rf"\b{name}\b", f"{weekday} {date}".lower()):
+            wd = i
+            break
+    month = None
+    for i, name in enumerate(_MONTHS):
+        if re.search(rf"\b({name}|{name[:3]})\b", str(date).lower()):
+            month = i + 1
+            break
+    # a weekday word is not a date: strip it before looking for the day
+    rest = re.sub("|".join(_DAYS), " ", str(date).lower())
+    return wd, (month, _day_of_month(rest))
+
+
+def normalize_day(raw, text):
+    """The extractor's story_day, checked: weekday/date kept only with a
+    quote that is in the chapter and names them; after_previous an integer
+    0-60 or None."""
+    raw = raw if isinstance(raw, dict) else {}
+    after = raw.get("after_previous")
+    try:
+        after = int(after) if after is not None and str(after).strip() != "" \
+            else None
+    except (TypeError, ValueError):
+        after = None
+    if after is not None and not 0 <= after <= 60:
+        after = None
+    out = {"after_previous": after, "weekday": "", "date": "", "quote": "",
+           "flashback": raw.get("flashback") is True}
+    quote = " ".join(str(raw.get("quote") or "").split())
+    weekday = " ".join(str(raw.get("weekday") or "").split())
+    date = " ".join(str(raw.get("date") or "").split())
+    if quote and _found(quote, text):
+        wd, (_, dom) = parse_day(weekday, date)
+        qwd, (_, qdom) = parse_day(quote, quote)
+        # the quote must say what is recorded: no weekday the text never named
+        if wd is not None and qwd == wd:
+            out["weekday"] = _DAYS[wd].capitalize()
+        if dom is not None and qdom == dom:
+            out["date"] = date
+        if out["weekday"] or out["date"]:
+            out["quote"] = quote
+    return out
+
+
+def _ordinal(month, day):
+    return sum(_MONTH_DAYS[:month - 1]) + day
+
+
+def story_days(chronology, upto=None):
+    """[(chapter, count, day, story_day)] in chapter order. Chapter 1 is day
+    0 of count 0; each chapter adds its after_previous. A flashback or an
+    unknown gap starts a new count at day 0: days are compared only within
+    one count."""
+    rows, count, day = [], -1, 0
+    for n in sorted(k for k in chronology if upto is None or k < upto):
+        sd = (chronology[n] or {}).get("story_day") or {}
+        after = sd.get("after_previous")
+        if not rows or sd.get("flashback") or after is None:
+            count, day = count + 1, 0
+        else:
+            day += after
+        rows.append((n, count, day, sd))
+    return rows
+
+
+def check_story_day(number, text, chronology):
+    """Lint findings for chapter `number`: its named weekday or date does
+    not fit the days counted since an earlier chapter that named one.
+    Raised only while the quote is still in the chapter."""
+    rows = story_days(chronology, upto=number + 1)
+    mine = next((r for r in rows if r[0] == number), None)
+    if not mine or not mine[3].get("quote") or not _found(mine[3]["quote"], text):
+        return []
+    _, count, day, sd = mine
+    wd, (month, dom) = parse_day(sd.get("weekday"), sd.get("date"))
+    for m, mcount, mday, msd in rows:
+        if m >= number or mcount != count or not msd.get("quote"):
+            continue
+        owd, (omonth, odom) = parse_day(msd.get("weekday"), msd.get("date"))
+        gap, problem = day - mday, None
+        if wd is not None and owd is not None and (owd + gap) % 7 != wd:
+            problem = (f"it opens {gap} day(s) after Ch{m}, which was "
+                       f"{_DAYS[owd].capitalize()} (\"{msd['quote']}\"), so "
+                       f"it should be {_DAYS[(owd + gap) % 7].capitalize()}")
+        elif dom is not None and odom is not None and (month or omonth) \
+                and omonth:
+            diff = _ordinal(month or omonth, dom) - _ordinal(omonth, odom)
+            if diff < 0 and not month and omonth < 12:
+                # "the second" after "30 October": the next month
+                diff = _ordinal(omonth + 1, dom) - _ordinal(omonth, odom)
+            if diff != gap:
+                problem = (f"it opens {gap} day(s) after Ch{m}, which was "
+                           f"{msd['date']} (\"{msd['quote']}\"), and the "
+                           f"dates are {diff} day(s) apart")
+        if problem:
+            return [{
+                "check": "story_day",
+                "detail": f"\"{sd['quote']}\" sets this chapter on "
+                          f"{sd.get('weekday') or sd.get('date')}, but "
+                          f"{problem}. Fix the day this chapter names, or the "
+                          "time that passes between the chapters.",
+            }]
+    return []
+
+
+def render_days(chronology, upto=None):
+    """One line for STORY FACTS: which day each chapter opened on."""
+    parts = []
+    for n, count, day, sd in story_days(chronology, upto):
+        named = " ".join(x for x in (sd.get("weekday"), sd.get("date")) if x)
+        label = f"day {day + 1}" if count == 0 else ""
+        if label or named:
+            parts.append(f"Ch{n} " + ", ".join(x for x in (label, named) if x))
+    if not parts:
+        return ""
+    return ("Story days (counted from chapter 1; keep weekdays and dates in "
+            "step with them): " + "; ".join(parts))
+
+
+# ---- ages the extractor gave the wrong person
+#
+# Run 20261216-203504-61f7 recorded "Archie's age: seventy" from a line about
+# Callum ("Then write that he was seventy..."): held against later chapters,
+# it would have flagged every correct mention of Archie's 24 years.
+
+_AGE_SUBJECT = re.compile(r"\bage\b|\bhow old\b|\byears old\b", re.IGNORECASE)
+
+
+def bible_age(character):
+    """The age a bible character's description gives ("the victim, 70.",
+    "aged 24"), or None."""
+    text = str(character.get("age") or "") or str(character.get("description") or "")
+    m = re.search(r"(?:^|,\s*|\baged?\s+)(\d{1,3})\b", text)
+    return int(m.group(1)) if m else None
+
+
+def drop_misattributed_ages(entries, characters):
+    """Calendar entries minus each age given to a character the bible gives
+    a different age, from a quote that does not name that character."""
+    kept = []
+    for entry in entries or []:
+        subject = entry.get("subject") or ""
+        wrong = False
+        if _AGE_SUBJECT.search(subject) and not re.search(
+                r"\b(when|at the time|then|was \w+ when)\b", subject, re.I):
+            numbers = value_key(entry.get("value") or "")["numbers"]
+            for c in characters or []:
+                parts = [p for p in str(c.get("name") or "").split()
+                         if len(p) > 2 and p[0].isupper()]
+                if not any(re.search(rf"\b{re.escape(p)}\b", subject)
+                           for p in parts):
+                    continue
+                age = bible_age(c)
+                quote = entry.get("quote") or ""
+                named = any(re.search(rf"\b{re.escape(p)}\b", quote)
+                            for p in parts)
+                if age is not None and numbers and age not in numbers \
+                        and not named:
+                    wrong = True
+                break
+        if not wrong:
+            kept.append(entry)
+    return kept

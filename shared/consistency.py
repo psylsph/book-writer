@@ -228,6 +228,19 @@ def _is_name_variant(token, name_word):
         and t != n and (t in (n + "s", n + "es") or len(t) - len(n) >= 2)
 
 
+_INTERJECTION = r'(?:^|[.!?]["\u201d\u2019]?\s+|["\u201c\u2018]){}[,.!?]'
+
+
+def _only_as_interjection(token, text):
+    """Every use opens a sentence or a quote and is followed at once by
+    punctuation ('"Grand," he said'): a word said on its own, not a
+    misspelled name. A run flagged "Grand" as a typo for Grant."""
+    uses = len(re.findall(rf"\b{re.escape(token)}\b", text))
+    alone = len(re.findall(_INTERJECTION.format(re.escape(token)), text,
+                           re.MULTILINE))
+    return uses > 0 and alone == uses
+
+
 def _name_findings(text, bible, ignore=()):
     """Flag tokens that are near-misses of bible character names.
 
@@ -241,6 +254,8 @@ def _name_findings(text, bible, ignore=()):
     token_counts = Counter(re.findall(r"\b[A-Z][a-z]{2,}\b", text))
     for token, count in token_counts.items():
         if token in _NOT_NAMES or token in known or token.lower() in ignored:
+            continue
+        if _only_as_interjection(token, text):
             continue
         for name_word in known:
             if _is_name_variant(token, name_word):
@@ -716,15 +731,40 @@ def garbled_words(before, after):
                    if w.lower() not in known and _GARBLED_RE.match(w)})
 
 
-def introduced_names(before, after):
+_PLACES = None
+
+
+def real_places():
+    """Real place names (shared/place_names.json), loaded once; a missing
+    or broken file means none (the check then stays strict)."""
+    global _PLACES
+    if _PLACES is None:
+        path = Path(__file__).with_name("place_names.json")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        _PLACES = frozenset(str(w) for key, words in data.items()
+                            if not key.startswith("_") and isinstance(words, list)
+                            for w in words)
+    return _PLACES
+
+
+def introduced_names(before, after, places=False):
     """Names `after` uses mid-sentence that `before` never contains in any
     case. The polish pass must not change any name or fact, and the reviewer
     does not see the polished text, so a polish that renames a character or
     invents a place is caught here, in code. Recapitalising a word the draft
-    already had ("london" -> "London") is not a new name."""
+    already had ("london" -> "London") is not a new name.
+
+    places=True also accepts real places (real_places()): for text written
+    afresh, where naming Inverness or the Clyde invents nothing. A run
+    refused 4 of 7 re-drafts for exactly that. The polish keeps the strict
+    form: it must not add a fact, real or not."""
     known = {w.lower() for w in re.findall(r"[A-Za-z]+", before)}
+    real = real_places() if places else ()
     return sorted({m for m in _MID_SENTENCE_CAP.findall(after)
-                   if not _is_known_word(m, known)})
+                   if m not in real and not _is_known_word(m, known)})
 
 
 def _is_known_word(word, known):

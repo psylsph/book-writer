@@ -321,3 +321,174 @@ def test_the_editor_sends_a_backwards_clock_to_the_reviser(tmp_path,
     editor.run_editor(only=1)
     assert asked and "[lint] the clock runs backwards" in asked[0]
     assert "At ten the bell" in STORY["final"][1]
+
+
+# ---- the story day of each chapter (run 20261216-203504-61f7: two chapters
+# both "Wednesday" with two days between them; Sunday the ninth vs the tenth)
+
+from shared.story_calendar import (check_story_day, normalize_day,  # noqa: E402
+                                   parse_day, render_days, story_days)
+
+
+def _day(after, weekday="", date="", quote="", flashback=False):
+    return {"story_day": {"after_previous": after, "weekday": weekday,
+                          "date": date, "quote": quote, "flashback": flashback}}
+
+
+def test_parse_day_reads_weekdays_and_dates():
+    assert parse_day("Sunday", "Sunday, the ninth of October") == (6, (10, 9))
+    assert parse_day("", "the 21st") == (None, (None, 21))
+    assert parse_day("", "twenty-first of May") == (None, (5, 21))
+    assert parse_day("Wednesday", "") == (2, (None, None))
+
+
+def test_normalize_day_keeps_only_what_the_quote_says():
+    text = "It was Wednesday, and the gale had dropped."
+    got = normalize_day({"after_previous": "1", "weekday": "Wednesday",
+                         "quote": "It was Wednesday"}, text)
+    assert got == {"after_previous": 1, "weekday": "Wednesday", "date": "",
+                   "quote": "It was Wednesday", "flashback": False}
+    # a weekday the quote does not name, a quote not in the text, a silly gap
+    assert normalize_day({"after_previous": 1, "weekday": "Friday",
+                          "quote": "It was Wednesday"}, text)["weekday"] == ""
+    assert normalize_day({"weekday": "Wednesday", "quote": "It was Monday"},
+                         text)["quote"] == ""
+    assert normalize_day({"after_previous": 400}, text)["after_previous"] is None
+    assert normalize_day("junk", text)["after_previous"] is None
+
+
+def test_a_weekday_that_does_not_fit_the_days_counted_is_a_finding():
+    ch7 = "Wednesday. Light out 14.20 approx."
+    chronology = {4: _day(None, "Wednesday", quote="It was Wednesday"),
+                  5: _day(1), 6: _day(1),
+                  7: _day(1, "Wednesday", quote="Wednesday. Light out")}
+    found = check_story_day(7, ch7, chronology)
+    assert len(found) == 1 and found[0]["check"] == "story_day"
+    assert "3 day(s) after Ch4, which was Wednesday" in found[0]["detail"]
+    assert "should be Saturday" in found[0]["detail"]
+    # revised away: the chapter no longer names the day
+    assert check_story_day(7, "Light out at twenty past two.", chronology) == []
+    # the right weekday is fine
+    chronology[7] = _day(1, "Saturday", quote="Saturday. Light out")
+    assert check_story_day(7, "Saturday. Light out.", chronology) == []
+
+
+def test_dates_must_be_as_far_apart_as_the_days_counted():
+    chronology = {1: _day(None, "Sunday", "Sunday 9 October",
+                          quote="Sunday 9 October"),
+                  2: _day(1, "", "the tenth", quote="the morning of the tenth"),
+                  3: _day(1, "", "the tenth", quote="still the tenth")}
+    assert check_story_day(2, "It was the morning of the tenth.", chronology) == []
+    found = check_story_day(3, "It was still the tenth.", chronology)
+    assert "dates are 1 day(s) apart" in found[0]["detail"]
+    # the next month: "the second" after the 30th
+    chronology = {1: _day(None, "", "30 October", quote="30 October"),
+                  2: _day(3, "", "the second", quote="the second")}
+    assert check_story_day(2, "By the second it was over.", chronology) == []
+
+
+def test_a_flashback_or_an_unknown_gap_is_not_compared():
+    chronology = {1: _day(None, "Monday", quote="Monday came"),
+                  2: _day(None, "Friday", quote="Friday came")}
+    assert check_story_day(2, "Friday came.", chronology) == []
+    chronology[2] = _day(1, "Friday", quote="Friday came", flashback=True)
+    assert check_story_day(2, "Friday came.", chronology) == []
+    assert [r[1] for r in story_days(chronology)] == [0, 1]
+
+
+def test_the_days_are_rendered_for_the_writer_and_reviewer():
+    chronology = {1: _day(None, "Sunday", quote="Sunday"), 2: _day(1), 3: _day(2)}
+    assert render_days(chronology, upto=3) == (
+        "Story days (counted from chapter 1; keep weekdays and dates in step "
+        "with them): Ch1 day 1, Sunday; Ch2 day 2")
+    assert render_days({}) == ""
+
+
+def test_the_extractor_records_the_story_day_and_the_writer_sees_it(
+        tmp_path, monkeypatch):
+    from agents import writer
+    from shared.llm_client import load_config
+    from shared.story import reset_story, set_story
+    path = tmp_path / "config.yaml"
+    path.write_text(f'output:\n  directory: "{tmp_path}"\n'
+                    "book:\n  extraction_checks: false\n")
+    load_config(path)
+    reset_story()
+    asked = []
+
+    def fake(prompt, **kwargs):
+        asked.append(prompt)
+        return json.dumps({"summary": "s", "present": [], "events": [],
+                           "story_day": {"after_previous": None,
+                                         "weekday": "Sunday",
+                                         "quote": "It was Sunday"}})
+    monkeypatch.setattr(writer, "generate_with_wait", fake)
+    _, state = writer._summarize_and_extract(1, "T", "It was Sunday. Rain.")
+    assert '"story_day": {"after_previous"' in asked[0]
+    assert "- story_day: the day this chapter OPENS on" in asked[0]
+    assert state["story_day"]["weekday"] == "Sunday"
+    # the next chapter's writer is told the days so far
+    set_story("chronology", {1: state, 2: _day(2)})
+    set_story("chapters", [{"number": n, "title": f"C{n}", "summary": "s"}
+                           for n in (1, 2, 3)])
+    assert render_days({1: state, 2: _day(2)}).endswith(
+        "Ch1 day 1, Sunday; Ch2 day 3")
+
+
+def test_the_editor_sends_a_wrong_weekday_to_the_reviser(tmp_path, monkeypatch):
+    from agents import editor
+    from shared.llm_client import load_config
+    from shared.prompts import unfence
+    from shared.story import STORY, reset_story, set_story
+    path = tmp_path / "config.yaml"
+    path.write_text(f'output:\n  directory: "{tmp_path / "out"}"\n'
+                    "book:\n  words_per_chapter: 130\n  final_read: false\n"
+                    "  revision_rounds: 1\n  extra_length_rounds: 0\n"
+                    "agents:\n  reviewer:\n    enabled: false\n")
+    load_config(path)
+    reset_story()
+    filler = " ".join(["The wind kept on at the glass."] * 20)
+    draft = "It was Wednesday again. " + filler
+    set_story("chapters", [{"number": n, "title": f"C{n}", "summary": "s",
+                            "part": ""} for n in (1, 2)])
+    set_story("bible", {"title": "T", "characters": [], "constraints": []})
+    set_story("title", "T")
+    set_story("drafts", {1: "It was Wednesday. " + filler, 2: draft})
+    set_story("final", {1: "It was Wednesday. " + filler})
+    set_story("chronology", {
+        1: _day(None, "Wednesday", quote="It was Wednesday"),
+        2: _day(1, "Wednesday", quote="It was Wednesday again")})
+    asked = []
+
+    def prose(prompt, **kwargs):
+        if "You are revising" in prompt:
+            asked.append(prompt)
+            return draft.replace("It was Wednesday again", "It was Thursday")
+        return unfence(prompt, "chapter")
+    monkeypatch.setattr(editor, "generate_prose", prose)
+    editor.run_editor(only=2)
+    assert asked and "should be Thursday" in asked[0]
+    assert "It was Thursday" in STORY["final"][2]
+
+
+def test_an_age_given_to_the_wrong_character_is_dropped():
+    # run 20261216-203504-61f7: "Archie's age: seventy" from a line about
+    # Callum ("Then write that he was seventy")
+    from shared.story_calendar import bible_age, drop_misattributed_ages
+    people = [{"name": "Archie Grant", "description": "Fiona's son, 24. Broke."},
+              {"name": "Callum Reid", "description": "the victim, 70. Gruff."}]
+    assert [bible_age(p) for p in people] == [24, 70]
+    assert bible_age({"name": "X", "description": "aged 9, small"}) == 9
+    assert bible_age({"name": "X", "description": "a 1960s child"}) is None
+    wrong = {"subject": "Archie's age", "value": "seventy",
+             "quote": "Then write that he was seventy"}
+    named = {"subject": "Archie's age", "value": "thirty",
+             "quote": "Archie was thirty"}            # the text says it: keep
+    right = {"subject": "Callum Reid's age", "value": "seventy",
+             "quote": "Old man. Seventy."}
+    past = {"subject": "Archie's age when he left", "value": "nine",
+            "quote": "he left at nine"}
+    other = {"subject": "how long the cottage stood empty",
+             "value": "eleven months", "quote": "stood empty eleven months"}
+    assert drop_misattributed_ages([wrong, named, right, past, other],
+                                   people) == [named, right, past, other]

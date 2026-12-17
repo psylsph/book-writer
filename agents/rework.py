@@ -160,7 +160,7 @@ def rework_chapter(number, instruction, text=None, apply=True, strict=False):
             return 1
     # strict: a name the BOOK knows (seed, bible, other chapters) is fine
     known = source + "\n" + _redraft_known_text(number) if strict else source
-    new_names = introduced_names(known, result)
+    new_names = introduced_names(known, result, places=strict)
     if new_names and strict:
         print("[REWORK] The reply names people or places the chapter did not "
               f"({', '.join(new_names[:8])}), so it was not used. Nothing "

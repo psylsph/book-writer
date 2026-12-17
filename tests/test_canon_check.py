@@ -237,3 +237,27 @@ def test_the_second_look_judges_the_reason_not_the_quote_alone(monkeypatch):
     assert second.startswith("CHAPTER 4:")           # the cached prefix
     assert "THEIR REASON: the body is found after her first night" in second
     assert "The quote only marks where to look" in second
+
+
+def test_a_broken_fact_is_reported_at_the_first_chapter_only(tmp_path,
+                                                             monkeypatch):
+    # run 20261216-203504-61f7: chapter 1 put the death on the wrong night
+    # and every later chapter followed it; fix it once, at chapter 1
+    out = _config(tmp_path)
+    set_story("canon_answers", {})
+    set_story("canon_broken", {})
+    quote = "Archie knocked at grey light."
+    yes = [{"contradicts": True, "quote": quote, "why": "w"}, {"answer": True}]
+    calls = _llm(monkeypatch, *yes)
+    assert len(canon_check.check_chapter(1, CHAPTER, [FACTS[1]])) == 1
+    assert canon_check.check_chapter(2, CHAPTER, [FACTS[1]]) == []
+    assert len(calls) == 2                               # chapter 2 not asked
+    log = (out / "interim" / "canon_review_chapter_02.md").read_text()
+    assert "chapter 1 already contradicts it; fix it there" in log
+    # fixed in chapter 1: later chapters are asked again
+    fixed = CHAPTER.replace("grey", "first")
+    _llm(monkeypatch, {"contradicts": False})
+    canon_check.check_chapter(1, fixed, [FACTS[1]])
+    calls = _llm(monkeypatch, {"contradicts": False})
+    canon_check.check_chapter(2, CHAPTER, [FACTS[1]])
+    assert len(calls) == 1

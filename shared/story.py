@@ -28,6 +28,9 @@ DEFAULTS = {
                           # the draft (review as you go; see main.py)
     "chapter_notes": {},  # chapter number -> {drafted_at, edited_at, note}
     "output_path": "", # where the final book was actually written
+    "canon_broken": {},   # fact -> the first chapter the canon check found
+                          # contradicting it (this run only, never saved)
+    "midpoint_read": None,  # {after, facts, fixes}: agents/editor.py
     "canon_answers": {},  # (chapter, fact) -> the canon check's last answer,
                           # reused while the fact's sentences are unchanged;
                           # this run only, never saved (agents/canon_check.py)
@@ -56,3 +59,14 @@ def get_story(key=None):
 
 
 reset_story()  # fresh copies: never hand out DEFAULTS' mutable values
+
+
+def render_settled(number):
+    """The halfway read's settled facts for chapter `number` (one block for
+    the writer and reviewer; "" before the read and for the chapters it
+    covered). agents/editor.py midpoint_read() fills them."""
+    record = STORY.get("midpoint_read") or {}
+    if not record.get("facts") or number <= int(record.get("after") or 0):
+        return ""
+    return (f"SETTLED FACTS (from a read of chapters 1-{record['after']}; "
+            "keep to them):\n" + "\n".join(f"- {f}" for f in record["facts"]))

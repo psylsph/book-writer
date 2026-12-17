@@ -228,9 +228,9 @@ def test_the_limit_counts_findings_not_chapters(tmp_path, llm, monkeypatch):
         "r", [(1, "One", "")], 2)
 
 
-def test_report_only_by_default(tmp_path, llm, monkeypatch):
+def test_report_only_when_set_to_0(tmp_path, llm, monkeypatch):
     editor, asked = _report_book(tmp_path, [], monkeypatch)
-    _config(tmp_path)                                     # final_read_fixes 0
+    _config(tmp_path, book="  final_read_fixes: 0\n")
     set_story("final_read", {"chapters": [1, 2, 3], "report": "Ch2 repeats."})
     assert editor.act_on_final_read(STORY["final"]) == []
     assert asked == [] and llm[0] == []
@@ -243,3 +243,12 @@ def test_a_refused_fix_keeps_the_chapter(tmp_path, llm, monkeypatch):
     llm[1]["text"] = _words(50, prefix="delta")
     fixes = editor.act_on_final_read(STORY["final"])
     assert fixes[0]["status"] == "not used" and STORY["final"][2] == CHAPTER
+
+
+def test_two_fixes_by_default(tmp_path, llm, monkeypatch):
+    # three test mysteries applied only right fixes: now on by default
+    editor, asked = _report_book(tmp_path, [], monkeypatch)
+    _config(tmp_path)
+    set_story("final_read", {"chapters": [1, 2, 3], "report": "Ch2 repeats."})
+    editor.act_on_final_read(STORY["final"])
+    assert len(asked) == 1                    # the fixes were planned

@@ -74,6 +74,15 @@ book:
   #        don't get a complete draft until the end. Needs the editor enabled.
   review_as_you_go: false
 
+  # With review_as_you_go: once the first half is written, read it as one
+  # (one call) for the facts it has settled - days, times, who knows what -
+  # and give them to every later chapter's writer and reviewer; up to two
+  # contradictions between its chapters (both passages quoted, checked in
+  # code) are fixed at once with strict reworks (interim/midpoint_read.md).
+  # A test run's whole-book read found a death night that slipped in
+  # chapter 2 and was built on for six chapters. Books under 4 chapters skip it.
+  midpoint_read: true
+
   # One reflection pass over the generated outline: the model names the points
   # where the plan has fallen into LLM habits (a safe ending, every thread tied
   # with a bow, a twist that was never set up, a middle that repeats a beat)
@@ -93,8 +102,9 @@ book:
   # most this many targeted chapter reworks (a repeated beat, an unearned
   # change, a contradicted thread), each done like `main.py --rework N`. A
   # rework that loses text, garbles words or invents names is not used; the
-  # replaced version is kept in interim/. 0 (the default) = report only.
-  final_read_fixes: 0
+  # replaced version is kept in interim/. 0 = report only. Default 2: on three
+  # test mysteries every fix that was applied was a right one.
+  final_read_fixes: 2
 
   # A genre profile: conventions for one genre, kept as data in
   # shared/genre_profiles.json. It sets the seed review's scene-length rule
@@ -131,6 +141,13 @@ book:
   #               on a local model; on a test book the whole-book read (final_read)
   #               found more, once
   review_checks: [continuity, outline, constraints, knowledge]
+
+  # Reads of each chapter's FIRST review, merged (an issue quoting a passage
+  # the first read already covered is not added twice). Re-reviews of a
+  # revision read once. On a test run the re-reviews found 1-3 problems the
+  # first review had missed in nearly every round; a second read costs one
+  # reviewer call per chapter. 1 = a single read.
+  review_passes: 2
 
   # Reword phrases a chapter reuses from earlier ones (6+ word phrases already
   # used twice before; and a book-wide list in lint_report.md).

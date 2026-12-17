@@ -48,6 +48,24 @@ documenting) when it ships.
   day is a `clock` finding; one subject given two values in a chapter is a
   `calendar` finding. Open: "dead for hours" against wet blood is not a
   time of day, and is still the reviewer's.
+- [x] **The day each chapter is set on.** Shipped (`story_day` in the
+  extractor; `shared/story_calendar.py`): days counted from chapter 1, and
+  named weekdays and dates checked against the count in code. Prompted by
+  run 20261216-203504-61f7 (two chapters on "Wednesday" two days apart; the
+  death on the ninth and the tenth). Open: measure how often the
+  extractor's after_previous is right; a chapter spanning several days is
+  checked only on its opening day.
+- [x] **Read the first half before writing the second.** Shipped
+  (`book.midpoint_read`, review as you go): settled facts to the later
+  chapters, up to two quoted contradictions fixed at once. Open: measure it
+  on a full run; a batch run (drafts first) does not get it.
+- [x] **Two reads for the first review.** Shipped (`book.review_passes: 2`):
+  the re-reviews of run 20261216-180247-123c found 1-3 problems the first
+  review missed in nearly every round. Open: measure how many of the second
+  read's extra findings are real.
+- [x] **Real places are not invented names.** Shipped
+  (`shared/place_names.json`, re-drafts and whole-book fixes only); and a
+  word said on its own ("Grand,") is not a name typo.
 - [x] **Planted details that never pay off.** Shipped (`shared/setups.py`):
   the extractor records each chapter's set-ups and which open ones it pays
   off (by number); the last third of the book is told what is still
@@ -156,11 +174,12 @@ documenting) when it ships.
   richer voice set per narrator than one sample (diction, sentence length),
   checked after drafting; a rework cannot change the bible, so a fact in it
   that the author overrides stays until the bible is edited.
-- [x] **Act on the whole-book report.** Shipped, opt-in:
+- [x] **Act on the whole-book report.** Shipped, on by default (2 fixes)
+  since three runs applied only right fixes:
   `book.final_read_fixes: N` turns up to N single-chapter findings into
   strict reworks (no truncation, no invented names, no garbled copy); the
   plan and outcomes are saved with the report so a resume never repeats one.
-  Off by default until it is measured on more books: on the 8-chapter
+  On the 8-chapter
   mystery run (20261216-130323-cc83) both of 2 planned fixes were applied
   and both were right (a test a character proposed and never tried; the
   arithmetic of three tide times). Two later runs asked for 2 and got 1: the

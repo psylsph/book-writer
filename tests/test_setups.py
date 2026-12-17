@@ -146,3 +146,22 @@ def test_the_lint_report_lists_setups_never_used(tmp_path):
     assert "damp cloth" not in report.split("## Findings")[0].split(
         "never paid off")[1]
     assert "the ferry" not in report     # the last chapter's own are its ending
+
+
+def test_the_chapter_prompt_carries_the_story_days(tmp_path):
+    # run 20261216-203504-61f7 set two chapters on "Wednesday" two days
+    # apart: the writer is now told which day each chapter opened on
+    from agents import writer
+    from shared.llm_client import get_config
+    _config(tmp_path)
+    chapters = [{"number": n, "title": f"C{n}", "summary": "s"}
+                for n in range(1, 4)]
+    chronology = {1: {"story_day": {"after_previous": None,
+                                    "weekday": "Wednesday",
+                                    "quote": "It was Wednesday"}},
+                  2: {"story_day": {"after_previous": 1}}}
+    prompt = writer._chapter_prompt(
+        chapters[2], chapters, title="T", bible={"characters": []},
+        research={}, drafts={}, summaries={}, chronology=chronology,
+        cfg=get_config(), window=8, min_words=10, max_words=20)
+    assert "Ch1 day 1, Wednesday; Ch2 day 2" in prompt

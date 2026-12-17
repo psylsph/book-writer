@@ -21,12 +21,13 @@ import re
 
 from agents import canon_check, knowledge_check
 from shared import genre, prompts
-from shared.story import STORY
+from shared.story import STORY, render_settled
 from shared.llm_client import (AbortRun, generate_with_wait,
                                get_config)
 from shared.llm_utils import extract_json
 from shared.web_search import quote_in_text
 from shared.output import chapter_filename, save_interim
+from shared.story_calendar import render_days
 from shared.story_state import (merge_states, render_story_facts,
                                 render_story_so_far)
 
@@ -164,8 +165,13 @@ def _build_prompt(number, title, draft, checks, bible):
         recap = render_story_so_far(
             {n: s.get("summary", "") for n, s in chronology.items()},
             before=number, window=window) or "(first chapter)"
+        days = render_days(chronology, upto=number)
+        settled = render_settled(number)
+        if settled:
+            days = (days + "\n" if days else "") + settled
         parts.append(f"STORY FACTS BEFORE THIS CHAPTER\n"
-                     f"{render_story_facts(prior)}\n\n"
+                     f"{render_story_facts(prior)}"
+                     + (f"\n{days}" if days else "") + "\n\n"
                      f"Chapter summaries so far:\n{recap}")
         types += CONTINUITY_TYPES
 
@@ -214,26 +220,9 @@ def _reviewer_role():
     return prompts.REVIEWER + genre.prompt_block("reviewer")
 
 
-def review_chapter(number, title, draft, save_review=True, prefix="review"):
-    """Review one chapter draft (see the module docstring for the checks).
-
-    Returns (verdict, issues) where verdict is "pass" or "revise" and issues
-    is a list of {type, description, fix} dicts. Raises when the model's
-    answer cannot be read (and EndpointUnavailable when the server is down);
-    run_reviewer() turns the former into UNREVIEWED so a bad reply never blocks a
-    run, but an evaluation needs to tell the two apart.
-
-    save_review=False leaves the run's own review_chapter_NN.md alone; --recheck
-    writes its own files so a re-review cannot overwrite what the run recorded.
-    `prefix` names the file it writes (review_chapter_NN.md by default).
-    """
-    bible = STORY.get("bible") or {}
-    checks = enabled_checks()
-    prompt = _build_prompt(number, title, draft, checks, bible)
-    # issue types that belong to a check that is switched off are dropped
-    disabled = {t for check, types in _TYPES_BY_CHECK.items()
-                if check not in checks for t in types}
-
+def _prompt_issues(number, draft, prompt, bible, disabled):
+    """One read by the reviewer: its issues whose quotes are in the chapter.
+    Raises when the reply cannot be read."""
     raw = generate_with_wait(
         prompt, system=prompts.with_bible(_reviewer_role(), bible),
         agent="reviewer", json_mode=True)
@@ -256,6 +245,68 @@ def review_chapter(number, title, draft, save_review=True, prefix="review"):
                 "description": str(issue["description"]).strip(),
                 "fix": str(issue.get("fix", "")).strip(),
             })
+    return issues
+
+
+def merge_issues(issues, more, draft):
+    """Add to `issues` (in place) each issue of `more` that is not already
+    there: one quoting a passage no kept issue quotes, or an unquoted one
+    (an outline gap) of a type no kept unquoted issue has. Returns how many
+    were added."""
+    added = 0
+    for issue in more:
+        quotes = _chapter_quotes(issue, draft)
+        if quotes:
+            seen = any(_overlap(quotes, _chapter_quotes(i, draft))
+                       for i in issues)
+        else:
+            seen = any(i["type"] == issue["type"]
+                       and not _chapter_quotes(i, draft) for i in issues)
+        if not seen:
+            issues.append(issue)
+            added += 1
+    return added
+
+
+def review_chapter(number, title, draft, save_review=True, prefix="review"):
+    """Review one chapter draft (see the module docstring for the checks).
+
+    Returns (verdict, issues) where verdict is "pass" or "revise" and issues
+    is a list of {type, description, fix} dicts. Raises when the model's
+    answer cannot be read (and EndpointUnavailable when the server is down);
+    run_reviewer() turns the former into UNREVIEWED so a bad reply never blocks a
+    run, but an evaluation needs to tell the two apart.
+
+    save_review=False leaves the run's own review_chapter_NN.md alone; --recheck
+    writes its own files so a re-review cannot overwrite what the run recorded.
+    `prefix` names the file it writes (review_chapter_NN.md by default).
+    """
+    bible = STORY.get("bible") or {}
+    checks = enabled_checks()
+    prompt = _build_prompt(number, title, draft, checks, bible)
+    # issue types that belong to a check that is switched off are dropped
+    disabled = {t for check, types in _TYPES_BY_CHECK.items()
+                if check not in checks for t in types}
+
+    issues = _prompt_issues(number, draft, prompt, bible, disabled)
+    passes = int(get_config()["book"].get("review_passes") or 1)
+    if prefix == "review" and passes > 1:
+        for _ in range(passes - 1):
+            # a second read of the same chapter: the re-reviews of run
+            # 20261216-180247-123c found 1-3 problems the first review had
+            # missed in nearly every round, so revising became a chase
+            try:
+                more = _prompt_issues(number, draft, prompt, bible, disabled)
+            except AbortRun:
+                raise
+            except Exception as e:      # the first read stands on its own
+                print(f"[REVIEWER] Chapter {number}: the second read could "
+                      f"not be used ({e}); keeping the first.")
+                break
+            added = merge_issues(issues, more, draft)
+            if added:
+                print(f"[REVIEWER] Chapter {number}: the second read found "
+                      f"{added} more issue(s).")
     if "knowledge" in checks and not any(i["type"] == "knowledge"
                                          for i in issues):
         # one narrow question per recorded secret; the broad review above

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from shared import genre, prompts
 from shared.story import STORY, set_story
-from shared.llm_utils import clean_llm_text, extract_json_list
+from shared.llm_utils import clean_llm_text, extract_json, extract_json_list
 from shared.llm_client import AbortRun, agent_enabled, \
     generate_prose, generate_with_wait, get_config
 from shared.output import (atomic_write_text, chapter_filename,
@@ -33,8 +33,9 @@ from shared.scene_checks import (cast_finding, chapter_cast, place_finding,
                                  seed_places)
 from shared.setups import open_setups
 from shared.story_calendar import (check_calendar, check_calendar_within,
-                                     check_clock)
+                                   check_clock, check_story_day, render_days)
 from shared.story_state import merge_states
+from shared.web_search import quote_in_text
 from agents.reviewer import (UNREVIEWED, compare_reviews, outline_required,
                              run_reviewer, write_review)
 from agents.writer import redraft_chapter, refresh_state
@@ -76,6 +77,7 @@ SEVERITY = {
     # (shared/story_calendar.py): a continuity error, but decided by word
     # matching, so below a reviewer-confirmed one
     "calendar": 3,
+    "story_day": 3,
     # the clock running backwards inside one chapter: read from times the
     # extractor listed, so possibly a memory it took for the present
     "clock": 2,
@@ -255,7 +257,7 @@ def _try_redraft(n, title, draft, lint, verdict, issues, full_lint, notes,
         notes.append(f"re-draft rejected (only {word_count(fresh)} words); kept "
                      "the earlier version")
         return draft, lint, verdict, issues
-    invented = introduced_names(_redraft_known_text(n), fresh)
+    invented = introduced_names(_redraft_known_text(n), fresh, places=True)
     if invented:
         print(f"[EDITOR] Chapter {n}: the re-draft brought in names the story "
               f"never used ({', '.join(invented[:5])}); keeping the earlier "
@@ -627,6 +629,9 @@ def run_editor(only=None, upto=None):
             # runs backwards
             findings += check_calendar_within(own.get("calendar"), text)
             findings += check_clock(text, own.get("clock"))
+            # the day it is set on against the days counted since earlier
+            # chapters that named theirs
+            findings += check_story_day(n, text, chronology)
             if pov:
                 slip = pov_slip_finding(text, pov, pov_why)
                 if slip:
@@ -1133,6 +1138,161 @@ def final_read(bodies):
     return report
 
 
+# ------------------------------------------------------- the halfway read
+#
+# Run 20261216-203504-61f7's whole-book read found the death night given as
+# Sunday the ninth in chapters 1-2 and the tenth in chapters 5 and 8, and
+# chapters 4 and 7 both set on "Wednesday". By then the slip had been built
+# on for six chapters. With review as you go, the first half is read once
+# when it is done: the facts it has settled go to every later chapter's
+# writer and reviewer, and up to MIDPOINT_FIXES contradictions between its
+# chapters (each quoted, the quotes checked in code) are fixed at once by
+# strict reworks, before anything else is built on them.
+
+MIDPOINT_MIN_CHAPTERS = 4
+MIDPOINT_FIXES = 2
+MAX_SETTLED_FACTS = 25
+
+
+def midpoint_after(chapters):
+    """The chapter after which the halfway read runs (None: book too short
+    or book.midpoint_read off)."""
+    if not bool(get_config()["book"].get("midpoint_read", True)):
+        return None
+    if len(chapters) < MIDPOINT_MIN_CHAPTERS:
+        return None
+    return chapters[len(chapters) // 2 - 1]["number"]
+
+
+def _midpoint_prompt(chunk):
+    first, last = chunk[0][0], chunk[-1][0]
+    return f"""Read chapters {first}-{last}, the first half of a novel still
+being written, as a continuity editor. The second half will be written from
+what these chapters have settled.
+
+1. List the SETTLED FACTS later chapters must keep: which day and date each
+chapter is set on and how many days pass between them, times that matter,
+who was where when, who knows what and who does not yet, how many people,
+ages, relationships, what objects are and where they are. One plain sentence
+each, with the chapter number. Facts stated in the text, not guesses.
+
+2. List CONTRADICTIONS between these chapters: two places that cannot both
+be true (a different day, time, count, name or event). Quote both passages
+exactly. Not a character lying or being wrong in what they say.
+
+Return ONLY JSON:
+{{"facts": ["Ch1: ..."], "contradictions": [{{"chapter": 5, "quote": "the
+exact words in that chapter", "against_chapter": 2, "against_quote": "the
+exact words in the earlier one", "instruction": "what to change in chapter 5
+so both agree, in one or two sentences"}}]}}
+Fix the later chapter unless the earlier one is the odd one out.
+
+CHAPTERS:
+{prompts.fence(''.join(block for _, _, block in chunk), 'book')}"""
+
+
+def _read_midpoint_chunk(chunk, bodies):
+    """(facts, fixes) from one part; ([], []) on an unreadable reply. A
+    contradiction counts only when both quotes are in the chapters named."""
+    try:
+        raw = generate_with_wait(_midpoint_prompt(chunk),
+                                 system=prompts.FINAL_READER, agent="editor",
+                                 json_mode=True)
+        data = extract_json(raw, expect="object")
+    except AbortRun:
+        raise
+    except Exception as e:
+        print(f"[EDITOR] The halfway read could not be used ({e}).")
+        return [], []
+    facts = [" ".join(str(f).split()) for f in data.get("facts") or []
+             if isinstance(f, str) and f.strip()]
+    fixes = []
+    for item in data.get("contradictions") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            n, m = int(item.get("chapter")), int(item.get("against_chapter"))
+        except (TypeError, ValueError):
+            continue
+        quote = " ".join(str(item.get("quote") or "").split())
+        other = " ".join(str(item.get("against_quote") or "").split())
+        instruction = " ".join(str(item.get("instruction") or "").split())
+        if (n not in bodies or m not in bodies or not quote or not other
+                or len(instruction.split()) < 4
+                or not quote_in_text(quote, bodies[n])
+                or not quote_in_text(other, bodies[m])):
+            continue                # evidence that is not in the book
+        fixes.append({"chapter": n, "status": "pending",
+                      "finding": f'Ch{n} "{quote}" against Ch{m} "{other}"',
+                      "instruction": instruction})
+    return facts, fixes
+
+
+def midpoint_read(bodies, after):
+    """Read chapters 1..after once (review as you go): save the settled
+    facts for the later chapters and fix up to MIDPOINT_FIXES contradictions
+    with strict reworks. Saved in state/, so a resume neither reads again
+    nor applies a fix twice. Returns the record, or None."""
+    record = dict(STORY.get("midpoint_read") or {})
+    if record.get("after") != after:
+        done = {n: b for n, b in bodies.items() if n <= after}
+        chapters = _in_book_order(done)
+        if not chapters:
+            return None
+        print(f"[EDITOR] Reading chapters 1-{after} for the facts the rest "
+              "of the book must keep...")
+        facts, fixes = [], []
+        for chunk in _book_chunks(chapters):
+            more_facts, more_fixes = _read_midpoint_chunk(chunk, done)
+            facts += more_facts
+            fixes += more_fixes
+        merged = {}
+        for fix in fixes:                       # one rework per chapter
+            if fix["chapter"] in merged:
+                merged[fix["chapter"]]["instruction"] += \
+                    f" Also: {fix['instruction']}"
+                merged[fix["chapter"]]["finding"] += f"; {fix['finding']}"
+            elif len(merged) < MIDPOINT_FIXES:
+                merged[fix["chapter"]] = fix
+        record = {"after": after, "facts": facts[:MAX_SETTLED_FACTS],
+                  "fixes": list(merged.values())}
+        set_story("midpoint_read", record)
+        save_state("midpoint_read", record)
+        save_interim("midpoint_read.md", _midpoint_markdown(record))
+        print(f"[EDITOR] Halfway read: {len(record['facts'])} settled "
+              f"fact(s), {len(record['fixes'])} contradiction(s) to fix "
+              "(interim/midpoint_read.md).")
+    pending = [f for f in record.get("fixes") or []
+               if f.get("status") == "pending"]
+    if pending:
+        from agents.rework import rework_chapter  # rework imports this module
+        for fix in pending:
+            print(f"[EDITOR] Halfway fix, chapter {fix['chapter']}: "
+                  f"{fix['instruction'][:160]}")
+            code = rework_chapter(fix["chapter"], fix["instruction"],
+                                  strict=True)
+            fix["status"] = "applied" if code == 0 else "not used"
+            set_story("midpoint_read", record)
+            save_state("midpoint_read", record)
+        save_interim("midpoint_read.md", _midpoint_markdown(record))
+    return record
+
+
+def _midpoint_markdown(record):
+    lines = [f"# The halfway read (chapters 1-{record['after']})", "",
+             "Settled facts given to the writer and reviewer of every later "
+             "chapter (book.midpoint_read):", ""]
+    lines += [f"- {f}" for f in record.get("facts") or []] or ["(none)"]
+    lines += ["", "## Contradictions fixed at once", ""]
+    for f in record.get("fixes") or []:
+        lines += [f"### Chapter {f['chapter']}: {f['status']}", "",
+                  f"- Finding: {f['finding']}",
+                  f"- Instruction: {f['instruction']}", ""]
+    if not record.get("fixes"):
+        lines.append("(none found)")
+    return "\n".join(lines) + "\n"
+
+
 # ------------------------------------------- acting on the whole-book report
 
 def _fix_plan_prompt(report, chapters, limit):
@@ -1227,13 +1387,13 @@ def _fixes_markdown(fixes):
 
 def act_on_final_read(bodies):
     """Turn the whole-book report into targeted chapter reworks
-    (book.final_read_fixes, 0 = report only). Each fix goes through the
+    (book.final_read_fixes, default 2; 0 = report only). Each fix goes through the
     rework path in strict mode (no truncation, no invented names, no
     garbled copy), so a bad one is refused and the chapter kept. The plan
     and each fix's outcome are saved with the report in state/, so a resume
     carries on where it stopped and never applies a fix twice. Returns the
     fixes ([] when none ran)."""
-    limit = int(get_config()["book"].get("final_read_fixes") or 0)
+    limit = int(get_config()["book"].get("final_read_fixes", 2) or 0)
     record = dict(STORY.get("final_read") or {})
     if limit <= 0 or not record.get("report"):
         return []
@@ -1331,6 +1491,14 @@ def _write_lint_report(bodies):
                   "is fine):", ""]
         lines += [f'- Ch{s["chapter"]}: {s["item"]} ("{s["quote"]}")'
                   for s in waiting]
+    chronology = STORY.get("chronology") or {}
+    days = render_days({n: chronology[n] for n in chronology if n in bodies})
+    if days:
+        # the book's timeline as the extractor counted it, for the author
+        lines += ["", "## Story days", "", days]
+        for n, _, body in chapters:
+            findings += [{**f, "detail": f"Ch{n}: {f['detail']}"}
+                         for f in check_story_day(n, body, chronology)]
     lines += ["", "## Findings", ""]
     if not findings:
         lines.append("No deterministic findings. "

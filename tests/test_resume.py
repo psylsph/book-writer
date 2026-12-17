@@ -24,6 +24,7 @@ def test_load_state_empty_when_no_interim(tmp_path):
     assert state["drafts"] == {}
     assert state["final"] == {}
     assert state["final_read"] is None
+    assert state["midpoint_read"] is None
     assert not has_resume()
 
 
@@ -95,6 +96,8 @@ def test_state_round_trip(tmp_path):
     save_state("unreviewed", [1])
     save_state("unrefreshed", [1])
     save_state("final_read", {"chapters": [1], "report": "holds"})
+    save_state("midpoint_read", {"after": 4, "facts": ["Ch1 is Sunday"],
+                                 "fixes": []})
     save_state("chapter_notes", {1: {"drafted_at": 5.0, "note": "polish rejected"}})
     assert (out / "state" / "drafts.json").exists()
     assert has_resume()
@@ -108,6 +111,8 @@ def test_state_round_trip(tmp_path):
     assert state["unreviewed"] == {1}
     assert state["unrefreshed"] == {1}
     assert state["final_read"] == {"chapters": [1], "report": "holds"}
+    assert state["midpoint_read"] == {"after": 4, "facts": ["Ch1 is Sunday"],
+                                      "fixes": []}
     assert state["chapter_notes"] == {1: {"drafted_at": 5.0,
                                           "note": "polish rejected"}}
     assert load_plan()["words_per_chapter"] == 900

@@ -16,7 +16,8 @@ KNOWN_KEYS = {
         "words_per_chapter", "word_count_tolerance", "revision_rounds",
         "extra_length_rounds", "max_length_ratio", "redraft_on_rejection",
         "review_as_you_go",
-        "plan_critique", "final_read", "review_checks",
+        "plan_critique", "final_read", "midpoint_read", "review_checks",
+        "review_passes",
         "repetition_lint", "name_lint_ignore", "summary_window",
         "extraction_checks", "seed_review", "seed_questions", "seed_auto_rounds",
         "style", "genre_profile", "final_read_fixes", "revision_mode",
@@ -56,7 +57,9 @@ DEFAULTS = {
         "redraft_on_rejection": True,   # one fresh draft when revising made it worse
         "plan_critique": True,          # one reflection pass over the outline
         "final_read": True,             # whole-book report after the last edit
-        "review_checks": None,          # None = every check
+        "review_checks": None,          # None = every default check
+        "review_passes": 2,             # reads of a chapter's first review, merged
+        "midpoint_read": True,          # review as you go: read the first half once
         "repetition_lint": True,
         "name_lint_ignore": [],
         "summary_window": 8,
@@ -67,7 +70,7 @@ DEFAULTS = {
         "style": {},                    # {} = no style checks (see README)
         "genre_profile": "",            # "" = no profile (shared/genre_profiles.json)
         "revision_mode": "edits",       # "rewrite": the whole chapter each round
-        "final_read_fixes": 0,          # 0 = the whole-book read only reports
+        "final_read_fixes": 2,          # 0 = the whole-book read only reports
     },
     "llm": {
         "base_url": "http://localhost:11434",

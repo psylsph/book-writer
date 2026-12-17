@@ -550,3 +550,21 @@ def test_a_mystery_victim_talked_about_is_not_alive():
     assert _dead_hits("Callum Reid walked down the stair.", name)
     assert _dead_hits("“Leave it,” said Callum.", name)
     assert _dead_hits("Callum's smile was the same as ever.", name)
+
+
+def test_real_places_are_not_invented_names_in_text_written_afresh():
+    # run 20261216-180247-123c refused 4 of 7 re-drafts for these
+    from shared.consistency import introduced_names
+    after = "She took the boat to Inverness, past the Clyde, and met Quillon."
+    assert introduced_names("", after) == ["Clyde", "Inverness", "Quillon"]
+    assert introduced_names("", after, places=True) == ["Quillon"]
+
+
+def test_a_word_said_on_its_own_is_not_a_misspelled_name():
+    # run 20261216-151951-c31f flagged '"Grand," he said' as a typo for Grant
+    from shared.consistency import _name_findings
+    bible = {"characters": [{"name": "Fiona Grant"}]}
+    text = '"Grand," he said, as they came in. Grand! It was fine.'
+    assert _name_findings(text, bible) == []
+    # a near-miss used mid-sentence is still a typo
+    assert _name_findings(text + " Mrs Grand nodded.", bible)

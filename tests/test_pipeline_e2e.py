@@ -68,8 +68,10 @@ def test_a_fresh_run_writes_the_whole_book(tmp_path, monkeypatch, capsys):
     # (no "canon": the brief's fact check is opt-in)
     assert fake.kinds == {"seed_review": 1, "architect": 1,
                           "researcher": 2,
-                          "writer": 2, "extractor": 2, "reviewer": 2,
-                          "polisher": 2, "final_read": 1}
+                          # two reads per first review (book.review_passes)
+                          "writer": 2, "extractor": 2, "reviewer": 4,
+                          # the read, then planning its fixes (final_read_fixes 2)
+                          "polisher": 2, "final_read": 2}
     assert "PIPELINE COMPLETE" in capsys.readouterr().out
 
 

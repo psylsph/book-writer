@@ -13,7 +13,7 @@ import time
 from shared import extraction_checks, genre, prompts, setups, story_calendar
 from shared.scene_checks import chapter_cast, chapter_pov, seed_places
 from shared.consistency import book_pov, style_rules
-from shared.story import STORY, set_story
+from shared.story import STORY, set_story, render_settled
 from shared.llm_utils import clean_llm_text, extract_json
 from shared.llm_client import (AbortRun, EndpointUnavailable, generate_prose,
                                generate_with_wait, get_config)
@@ -106,6 +106,9 @@ def _draft_chapter(n, prompt, system, min_words):
     return None
 
 
+PREVIOUS_ENDING_CHARS = 900
+
+
 def _summarize_and_extract(number, title, draft, fallback=True):
     """One call: prose summary (for later chapters' prompts) + structured
     story state (timeline, present characters, meetings, deaths, ...).
@@ -128,6 +131,19 @@ def _summarize_and_extract(number, title, draft, fallback=True):
     payoff_field = f"\n{setups.PAYOFF_FIELD}" if waiting else ""
     payoff_rule = (f"\n{setups.PAYOFF_RULE}\nOPEN SET-UPS:\n"
                    + setups.render_payoff_list(waiting)) if waiting else ""
+    # the previous chapter's end, so story_day can say how many days passed:
+    # given this chapter alone, the extractor answered "can't tell" for 6 of
+    # 8 chapters of run 20261216-203504-61f7
+    before = ((STORY.get("final") or {}).get(number - 1)
+              or (STORY.get("drafts") or {}).get(number - 1) or "")
+    when = ((STORY.get("chronology") or {}).get(number - 1) or {}).get("time")
+    previous = ""
+    if before:
+        tail = before.strip()[-PREVIOUS_ENDING_CHARS:]
+        previous = (f"\nTHE PREVIOUS CHAPTER ({number - 1}) - for story_day "
+                    "only" + (f"; it was set: {when}" if when else "")
+                    + ". How it ended:\n" + prompts.fence(tail, "previous")
+                    + "\n")
     prompt = f"""Analyse this chapter and return ONLY JSON (no fences):
 {{
   "summary": "3-4 factual sentences: key events, new characters or settings, how the chapter ends",
@@ -143,6 +159,7 @@ def _summarize_and_extract(number, title, draft, fallback=True):
   ],
 {story_calendar.EXTRACT_FIELD}
 {story_calendar.CLOCK_FIELD}
+{story_calendar.DAY_FIELD}
 {setups.EXTRACT_FIELD.rstrip(",") if not waiting else setups.EXTRACT_FIELD}{payoff_field.rstrip(",")}
 }}
 Rules:
@@ -153,10 +170,11 @@ Rules:
 - secret_revealed: someone learns something that was deliberately kept from someone else; "who" is the person who learns it. Do NOT record something said aloud to a whole group, an announcement, a joke or a public gesture, and do NOT record a private thought or realisation that nobody was told: those are not secrets. If the detail names who told whom, "who" is the person told, not the speaker.
 {story_calendar.EXTRACT_RULE}
 {story_calendar.CLOCK_RULE}
+{story_calendar.DAY_RULE}
 {setups.EXTRACT_RULE}{payoff_rule}
 - Only include events that actually happened in this chapter; use [] if none. When unsure, leave the event out: a missing event is better than an invented one.
 - Use character names exactly as written.
-{names_line}
+{names_line}{previous}
 Chapter {number}: {title}
 
 {prompts.fence(draft, "chapter")}"""
@@ -170,10 +188,13 @@ Chapter {number}: {title}
                        or _truncate(draft))
             state = normalize_state(number, title, data, canon, aliases)
             state["summary"] = summary
-            state["calendar"] = story_calendar.normalize_calendar(
-                data.get("calendar"), draft)
+            state["calendar"] = story_calendar.drop_misattributed_ages(
+                story_calendar.normalize_calendar(data.get("calendar"), draft),
+                (STORY.get("bible") or {}).get("characters"))
             state["clock"] = story_calendar.normalize_clock(
                 data.get("clock"), draft)
+            state["story_day"] = story_calendar.normalize_day(
+                data.get("story_day"), draft)
             state["setups"] = setups.normalize_setups(data.get("setups"), draft)
             state["payoffs"] = setups.normalize_payoffs(data.get("payoffs"),
                                                         waiting)
@@ -459,6 +480,12 @@ def _chapter_prompt(chapter, chapters, *, title, bible, research, drafts,
                                         window=window)
                     or "(This is the first chapter.)")
     story_facts = render_story_facts(merge_states(chronology, upto=n))
+    days = story_calendar.render_days(chronology, upto=n)
+    if days:
+        story_facts += ("\n" if story_facts else "") + days
+    settled = render_settled(n)
+    if settled:
+        story_facts += ("\n" if story_facts else "") + settled
     # the book's last chapters hear which planted details are still unused
     waiting = setups.render_open(setups.open_setups(chronology, upto=n), n,
                                  max((c["number"] for c in chapters), default=n))
